@@ -240,6 +240,23 @@ npm run build
 npm test
 ```
 
+### KEM-Uploads: Testvektor für TypeScript und Java
+
+[kem-uploads-v1.json](__tests__/fixtures/kem-uploads-v1.json) (`"version": 1`) enthält ausschließlich öffentliche, synthetische Testdaten für die Registrierung und den Upload von Einmalschlüsseln.
+Alle Schlüssel und Signaturen sind als Hex-Strings kodiert (`0–9`, `a–f`, zwei Zeichen pro Byte).
+
+| Öffentlicher ML-KEM-1024-Schlüssel (1568 Byte, 3136 Hex-Zeichen) | XEdDSA-Signatur (64 Byte, 128 Hex-Zeichen) |
+| --- | --- |
+| `registration.kemKey` | `registration.keyKemSignature` |
+| `oneTime.oneTimeKemKey` | `oneTime.oneTimeKemSignature` |
+
+Prüfe beide Signaturen mit demselben `identityKey` (öffentlicher X25519-Schlüssel, 32 Byte).
+Die beiden KEM-Schlüssel sind verschieden. `signKey` und `verifySignature` verwenden jeweils **die aus Hex dekodierten Schlüsselbytes**, nicht die UTF-8-Bytes des Hex-Texts.
+Für JWTs erhalten `signBytes` und `verifyBytes` dagegen die ASCII-Bytes von `base64url(header).base64url(payload)` einschließlich des Punkts.
+
+**Java ab 17:** Das npm-Paket enthält den Testvektor nicht. Lies die Datei aus dem Git-Checkout eines festgelegten Commits (`Path checkout`) mit `Files.readString(checkout.resolve("__tests__/fixtures/kem-uploads-v1.json"))`.
+Prüfe nach dem Parsen `version == 1` und dekodiere jedes Hex-Feld mit `HexFormat.of().parseHex(hex)` zu `byte[]`.
+
 ## 📄 Lizenz
 
 MIT
