@@ -4,10 +4,12 @@
  * https://signal.org/docs/specifications/doubleratchet/
  */
 
-import {DRState, MessageHeader, RatchetMessageHE} from './DR_Interfaces';
-import {encryptHeader, decryptHeader} from './HeaderEncryption';
-import {HKDF} from './HKDF';
-import {deriveSharedSecret, generateKeyPair, aesGcmEncrypt, aesGcmDecrypt} from './CryptoUtils';
+import {DRState, MessageHeader, RatchetMessageHE} from './DR_Interfaces.js';
+import {encryptHeader, decryptHeader} from './HeaderEncryption.js';
+import {HKDF} from './HKDF.js';
+import {deriveSharedSecret, generateKeyPair, aesGcmEncrypt, aesGcmDecrypt} from './CryptoUtils.js';
+import {DecryptionFailedError, SessionNotReadyError, TooManySkippedMessagesError} from '../errors.js';
+import {toBase64} from '../encoding.js';
 import {hmac} from '@noble/hashes/hmac.js';
 import {sha256} from '@noble/hashes/sha2.js';
 
@@ -16,15 +18,14 @@ const KDF_CK_MSG_KEY_CONST = new Uint8Array([0x01]);
 /** Single-byte constant for chain key derivation per Signal spec */
 const KDF_CK_CHAIN_KEY_CONST = new Uint8Array([0x02]);
 
+/** Max messages that may be skipped in one chain (spec 8.4, chosen value). */
+export const MAX_SKIP = 1000;
+/** Max skipped message keys kept per session; oldest are evicted first. */
+export const MAX_SKIPPED_TOTAL = 2000;
+
 /**
- * Leitet einen Message Key aus einem Chain Key mittels HMAC-SHA256 ab (KDF_CK)
- * Signal Spec: HMAC(ck, 0x01) -> message_key, HMAC(ck, 0x02) -> new_chain_key
- *
- * @param chainKey - Der aktuelle Chain Key (32 Bytes), darf nicht null sein
- * @returns Tuple aus [neuer Chain Key, Message Key] - jeweils 32 Bytes
- * @throws {Error} Wenn chainKey null ist
- *
- * @see https://signal.org/docs/specifications/doubleratchet/#kdf-chains
+ * Derives a message key from a chain key via HMAC-SHA256 (KDF_CK).
+ * Spec: HMAC(ck, 0x01) -> message_key, HMAC(ck, 0x02) -> new_chain_key
  */
 async function deriveMessageKey(chainKey: Uint8Array | null): Promise<[Uint8Array, Uint8Array]> {
     if (!chainKey) {
@@ -36,114 +37,71 @@ async function deriveMessageKey(chainKey: Uint8Array | null): Promise<[Uint8Arra
 }
 
 /**
- * Verschlüsselt den Nachrichteninhalt mit AES-256-GCM (AEAD)
- *
- * @param messageKey - Der Message Key für die Verschlüsselung (32 Bytes)
- * @param plaintext - Die zu verschlüsselnde Nachricht
- * @param encryptedHeader - Der verschlüsselte Header (wird in AD eingebunden)
- * @param associatedData - server verfication token?
- * @returns Verschlüsselter Ciphertext (IV + verschlüsselte Daten)
- *
- * @remarks
- * Die Associated Data (AD) wird konstruiert als: CONCAT(associatedData, encryptedHeader)
- * Dies garantiert Authentifizierung sowohl der zusätzlichen Daten als auch des Headers
+ * Builds the AEAD associated data for message encryption (spec 3.1):
+ * CONCAT(AD, enc_header) = u32be(len(AD)) || AD || enc_header
  */
+function buildAssociatedData(associatedData: Uint8Array, encryptedHeader: Uint8Array): Uint8Array {
+    const result = new Uint8Array(4 + associatedData.length + encryptedHeader.length);
+    const view = new DataView(result.buffer);
+    view.setUint32(0, associatedData.length, false);
+    result.set(associatedData, 4);
+    result.set(encryptedHeader, 4 + associatedData.length);
+    return result;
+}
+
 async function encryptMessageContent(
     messageKey: Uint8Array,
     plaintext: Uint8Array,
     encryptedHeader: Uint8Array,
-    associatedData?: Uint8Array
+    associatedData: Uint8Array
 ): Promise<Uint8Array> {
-    // Konstruiere Associated Data: CONCAT(AD, enc_header)
-    const ad = associatedData
-        ? concatArrays(associatedData, encryptedHeader)
-        : encryptedHeader;
-
-    // Verschlüssele mit AES-256-GCM
-    const ciphertext = aesGcmEncrypt(messageKey, plaintext, ad);
-
-    return ciphertext;
+    const ad = buildAssociatedData(associatedData, encryptedHeader);
+    return aesGcmEncrypt(messageKey, plaintext, ad);
 }
 
-/**
- * Entschlüsselt den Nachrichteninhalt mit AES-256-GCM (AEAD)
- *
- * @param messageKey - Der Message Key für die Entschlüsselung (32 Bytes)
- * @param ciphertext - Der verschlüsselte Ciphertext (IV + Daten)
- * @param encryptedHeader - Der verschlüsselte Header (wird in AD eingebunden)
- * @param associatedData - Optional: Zusätzliche authentifizierte Daten
- * @returns Entschlüsselter Plaintext
- * @throws {Error} Wenn die Authentifizierung fehlschlägt
- *
- * @remarks
- * Die Associated Data (AD) muss identisch zur Verschlüsselung sein: CONCAT(associatedData, encryptedHeader)
- */
 async function decryptMessageContent(
     messageKey: Uint8Array,
     ciphertext: Uint8Array,
     encryptedHeader: Uint8Array,
-    associatedData?: Uint8Array
+    associatedData: Uint8Array
 ): Promise<Uint8Array> {
-    // Konstruiere Associated Data: CONCAT(AD, enc_header)
-    const ad = associatedData
-        ? concatArrays(associatedData, encryptedHeader)
-        : encryptedHeader;
-
-    // Entschlüssele mit AES-256-GCM
-    const plaintext = aesGcmDecrypt(messageKey, ciphertext, ad);
-
-    return plaintext;
+    const ad = buildAssociatedData(associatedData, encryptedHeader);
+    return aesGcmDecrypt(messageKey, ciphertext, ad);
 }
 
 /**
- * Verschlüsselt eine Nachricht mit Header Encryption (RatchetEncryptHE)
+ * Encrypts a message with header encryption (RatchetEncryptHE).
  *
- * @param state - Aktueller Double Ratchet State mit Header Encryption
- * @param plaintext - Zu verschlüsselnde Nachricht
- * @param associatedData - Optional: Zusätzliche authentifizierte Daten (AEAD)
- * @returns Tuple aus [verschlüsselte Nachricht, neuer State]
- * @throws {Error} Wenn sendingChainKey oder sendingHeaderKey nicht initialisiert ist
- *
- * @remarks
- * Führt folgende Schritte aus:
- * 1. Leitet Message Key vom Sending Chain Key ab (KDF_CK)
- * 2. Erstellt Message Header (DH public key, Previous chain length, Message number)
- * 3. Verschlüsselt Header mit sendingHeaderKey (HENCRYPT)
- * 4. Verschlüsselt Nachricht mit Message Key (ENCRYPT mit AD)
- * 5. Inkrementiert Sending Message Number
- *
- * @see https://signal.org/docs/specifications/doubleratchet/#encrypting-messages
+ * @param state current Double Ratchet state
+ * @param plaintext message to encrypt
+ * @param associatedData required session AD (EncodeEC(IKA) || EncodeEC(IKB))
+ * @returns [message, new state]
+ * @throws SessionNotReadyError when the sending chain is not initialized (Bob before first receive)
  */
 export async function ratchetEncryptHE(
     state: DRState,
     plaintext: Uint8Array,
-    associatedData?: Uint8Array
+    associatedData: Uint8Array
 ): Promise<[RatchetMessageHE, DRState]> {
-    // Validiere dass CKs nicht None ist
-    if (!state.sendingChainKey) {
-        throw new Error('Cannot encrypt: sendingChainKey is not initialized. Perform DH ratchet first.');
+    if (!state.sendingChainKey || !state.HeaderKeys.sendingHeaderKey) {
+        throw new SessionNotReadyError('Cannot encrypt: sending chain is not initialized');
     }
 
-    // Leite neuen Chain Key und Message Key ab: CKs, mk = KDF_CK(CKs)
+    // CKs, mk = KDF_CK(CKs)
     const [newSendingChainKey, messageKey] = await deriveMessageKey(state.sendingChainKey);
 
-    // Erstelle Message Header: HEADER(DHRs, PN, Ns)
+    // header = HEADER(DHRs, PN, Ns); enc_header = HENCRYPT(HKs, header)
     const header: MessageHeader = {
         dh: state.ourEphemeralKeyPair.publicKey,
         pn: state.pn,
         n: state.messageNumbers.sending
     };
+    const encryptedHeader = encryptHeader(state.HeaderKeys.sendingHeaderKey, header);
 
-    // Verschlüssele Header: enc_header = HENCRYPT(HKs, header)
-    if (!state.HeaderKeys.sendingHeaderKey) {
-        throw new Error('Cannot encrypt header: sendingHeaderKey is not initialized');
-    }
-    const encryptedHeader = await encryptHeader(state.HeaderKeys.sendingHeaderKey, header);
-
-    // Verschlüssele Nachricht: ENCRYPT(mk, plaintext, CONCAT(AD, enc_header))
+    // ciphertext = ENCRYPT(mk, plaintext, CONCAT(AD, enc_header))
     const ciphertext = await encryptMessageContent(messageKey, plaintext, encryptedHeader, associatedData);
+    messageKey.fill(0);
 
-    // Inkrementiere Sending Message Number: Ns += 1
     const newState: DRState = {
         ...state,
         sendingChainKey: newSendingChainKey,
@@ -153,70 +111,62 @@ export async function ratchetEncryptHE(
         }
     };
 
-    return [{encryptedHeader, ciphertext}, newState];
+    return [{header: encryptedHeader, ciphertext}, newState];
 }
 
 /**
- * Entschlüsselt eine Nachricht mit Header Encryption (RatchetDecryptHE)
+ * Decrypts a message with header encryption (RatchetDecryptHE).
  *
- * @param state - Aktueller Double Ratchet State mit Header Encryption
- * @param message - Verschlüsselte Nachricht (encryptedHeader + ciphertext)
- * @param associatedData - Optional: Zusätzliche authentifizierte Daten (AEAD)
- * @returns Tuple aus [entschlüsselte Nachricht, neuer State]
- * @throws {Error} Wenn Header nicht entschlüsselt werden kann oder Chain Key null ist
- *
- * @remarks
- * Führt folgende Schritte aus:
- * 1. Versucht Entschlüsselung mit gespeicherten skipped message keys
- * 2. Entschlüsselt Header und prüft ob DH Ratchet Step nötig ist
- * 3. Überspringt fehlende Message Keys falls nötig
- * 4. Führt DH Ratchet Step aus falls nötig
- * 5. Leitet Message Key ab und entschlüsselt Nachricht
- * 6. Inkrementiert Receiving Message Number
- *
- * @see https://signal.org/docs/specifications/doubleratchet/#decrypting-messages
+ * @returns [plaintext, new state]
+ * @throws DecryptionFailedError on any authentication/decoding failure (state unchanged)
+ * @throws TooManySkippedMessagesError when MAX_SKIP would be exceeded
  */
 export async function ratchetDecryptHE(
     state: DRState,
     message: RatchetMessageHE,
-    associatedData?: Uint8Array
+    associatedData: Uint8Array
 ): Promise<[Uint8Array, DRState]> {
-    // Versuche Entschlüsselung mit skipped message keys: TrySkippedMessageKeysHE
+    // TrySkippedMessageKeysHE
     const skippedResult = await trySkippedMessageKeysHE(state, message, associatedData);
     if (skippedResult) {
         return skippedResult;
     }
 
-    // Entschlüssele Header und prüfe ob DH Ratchet nötig: DecryptHeader
-    const {header, dhRatchet} = await decryptHeaderHE(state, message.encryptedHeader);
+    // DecryptHeader
+    const {header, dhRatchet} = await decryptHeaderHE(state, message.header);
 
-    if (dhRatchet) {
-        // Überspringe Messages bis zur vorherigen Chain: SkipMessageKeysHE(pn)
-        state = await skipMessageKeysHE(state, header.pn);
+    try {
+        if (dhRatchet) {
+            // SkipMessageKeysHE(pn) then DHRatchetHE
+            state = await skipMessageKeysHE(state, header.pn);
+            state = await performDHRatchetHE(state, header);
+        }
 
-        // Führe DH Ratchet Step aus: DHRatchetHE
-        state = await performDHRatchetHE(state, header);
+        // SkipMessageKeysHE(n)
+        state = await skipMessageKeysHE(state, header.n);
+    } catch (e) {
+        if (e instanceof TooManySkippedMessagesError) {
+            throw e;
+        }
+        throw new DecryptionFailedError();
     }
 
-    // Überspringe Messages bis zur aktuellen: SkipMessageKeysHE(n)
-    state = await skipMessageKeysHE(state, header.n);
-
-    // Leite Message Key ab: CKr, mk = KDF_CK(CKr)
+    // CKr, mk = KDF_CK(CKr)
     if (!state.receivingChainKey) {
-        throw new Error(`Cannot derive message key: receivingChainKey is null after DH ratchet (header.n=${header.n}, Nr=${state.messageNumbers.receiving})`);
+        throw new DecryptionFailedError();
     }
     const [newReceivingChainKey, messageKey] = await deriveMessageKey(state.receivingChainKey);
 
-    // Entschlüssele Nachricht ZUERST: DECRYPT(mk, ciphertext, CONCAT(AD, enc_header))
-    // Wenn Body-Entschlüsselung fehlschlägt, gebe Original-State zurück (Rollback)
+    // DECRYPT(mk, ciphertext, CONCAT(AD, enc_header)); state stays unchanged on failure
     let plaintext: Uint8Array;
     try {
-        plaintext = await decryptMessageContent(messageKey, message.ciphertext, message.encryptedHeader, associatedData);
-    } catch (e) {
-        throw new Error(`Message body decryption failed, state unchanged: ${e instanceof Error ? e.message : e}`);
+        plaintext = await decryptMessageContent(messageKey, message.ciphertext, message.header, associatedData);
+    } catch {
+        messageKey.fill(0);
+        throw new DecryptionFailedError();
     }
+    messageKey.fill(0);
 
-    // Nur bei erfolgreicher Entschlüsselung State committen
     const newState: DRState = {
         ...state,
         receivingChainKey: newReceivingChainKey,
@@ -230,78 +180,49 @@ export async function ratchetDecryptHE(
 }
 
 /**
- * Entschlüsselt einen Message Header und prüft ob DH Ratchet nötig ist (DecryptHeader)
- *
- * @param state - Aktueller Double Ratchet State
- * @param encryptedHeader - Der verschlüsselte Header
- * @returns Objekt mit entschlüsseltem Header und DH Ratchet Flag
- * @throws {Error} Wenn Header mit keinem verfügbaren Key entschlüsselt werden kann
- *
- * @remarks
- * Versucht zuerst mit receivingHeaderKey (HKr) zu entschlüsseln.
- * Falls das fehlschlägt, versucht es mit receivingNextHeaderKey (NHKr).
- * Wenn NHKr erfolgreich ist, bedeutet das, dass ein DH Ratchet Step nötig ist.
+ * DecryptHeader: tries HKr first, then NHKr (which signals a DH ratchet step).
  */
 async function decryptHeaderHE(
     state: DRState,
     encryptedHeader: Uint8Array
 ): Promise<{ header: MessageHeader; dhRatchet: boolean }> {
-    // Versuche mit aktuellem receiving header key: HDECRYPT(HKr, enc_header)
-    let header = await decryptHeader(state.HeaderKeys.receivingHeaderKey, encryptedHeader);
+    let header = decryptHeader(state.HeaderKeys.receivingHeaderKey, encryptedHeader);
     if (header) {
         return {header, dhRatchet: false};
     }
 
-    // Versuche mit next receiving header key: HDECRYPT(NHKr, enc_header)
-    header = await decryptHeader(state.HeaderKeys.receivingNextHeaderKey, encryptedHeader);
+    header = decryptHeader(state.HeaderKeys.receivingNextHeaderKey, encryptedHeader);
     if (header) {
         return {header, dhRatchet: true};
     }
 
-    throw new Error('Failed to decrypt header with any available key');
+    throw new DecryptionFailedError();
 }
 
 /**
- * Führt einen DH Ratchet Step mit Header Encryption aus (DHRatchetHE)
- *
- * @param state - Aktueller Double Ratchet State
- * @param header - Der entschlüsselte Message Header mit neuem DH Public Key
- * @returns Neuer State nach DH Ratchet Step
- *
- * @remarks
- * Führt folgende Schritte aus:
- * 1. Speichert Previous Chain Length (PN = Ns)
- * 2. Rotiert Header Keys (HKs = NHKs, HKr = NHKr)
- * 3. Führt DH mit empfangenem Public Key durch und leitet Receiving Chain Key ab
- * 4. Generiert neues eigenes DH Key Pair
- * 5. Führt DH mit neuem Key Pair durch und leitet Sending Chain Key ab
- * 6. Setzt Message Numbers zurück (Ns = 0, Nr = 0)
- *
- * @see https://signal.org/docs/specifications/doubleratchet/#the-diffie-hellman-ratchet
+ * DHRatchetHE: performs the DH ratchet step after a header decrypted with NHKr.
  */
 async function performDHRatchetHE(state: DRState, header: MessageHeader): Promise<DRState> {
     const hkdf = new HKDF('SHA-512');
 
-    // Speichere vorherige Sending Chain Length
     const pn = state.messageNumbers.sending;
 
-    // Rotiere Header Keys: HKs = NHKs, HKr = NHKr
+    // Rotate header keys: HKs = NHKs, HKr = NHKr
     const sendingHeaderKey = state.HeaderKeys.sendingNextHeaderKey;
     const receivingHeaderKey = state.HeaderKeys.receivingNextHeaderKey;
 
-    // Speichere empfangenen Public Key
     const theirPublicKey = header.dh;
 
-    // Leite Receiving Chain Key und Next Receiving Header Key ab
+    // RK, CKr, NHKr = KDF_RK_HE(RK, DH(DHRs, DHRr))
     const dhOutput1 = await deriveSharedSecret(state.ourEphemeralKeyPair.privateKey, theirPublicKey);
     const [rootKey1, receivingChainKey, nextReceivingHeaderKey] = await hkdf.deriveKeysHE(state.rootKey, dhOutput1);
+    dhOutput1.fill(0);
 
-    // Generiere neues eigenes DH Key Pair
+    // DHs = GENERATE_DH(); RK, CKs, NHKs = KDF_RK_HE(RK, DH(DHs, DHRr))
     const newKeyPair = await generateKeyPair();
-
-    // Leite Sending Chain Key und Next Sending Header Key ab
     const dhOutput2 = await deriveSharedSecret(newKeyPair.privateKey, theirPublicKey);
     const [rootKey2, sendingChainKey, nextSendingHeaderKey] = await hkdf.deriveKeysHE(rootKey1, dhOutput2);
+    dhOutput2.fill(0);
 
     return {
         rootKey: rootKey2,
@@ -309,11 +230,7 @@ async function performDHRatchetHE(state: DRState, header: MessageHeader): Promis
         receivingChainKey: receivingChainKey,
         ourEphemeralKeyPair: newKeyPair,
         theirEphemeralPublicKey: theirPublicKey,
-
-        messageNumbers: {
-            sending: 0,
-            receiving: 0
-        },
+        messageNumbers: {sending: 0, receiving: 0},
         pn: pn,
         skippedMessageKeys: state.skippedMessageKeys,
         HeaderKeys: {
@@ -326,84 +243,55 @@ async function performDHRatchetHE(state: DRState, header: MessageHeader): Promis
 }
 
 /**
- * Versucht eine Nachricht mit gespeicherten Skipped Message Keys zu entschlüsseln (TrySkippedMessageKeysHE)
- * Signal Spec Section 4: Iteriert alle gespeicherten (hk, n) -> mk Einträge
- *
- * @param state - Aktueller Double Ratchet State
- * @param message - Verschlüsselte Nachricht
- * @param associatedData - Optional: Zusätzliche authentifizierte Daten
- * @returns Tuple aus [entschlüsselte Nachricht, neuer State] oder null wenn kein passender Key gefunden
+ * TrySkippedMessageKeysHE: tries each stored (hk, n) -> mk entry.
  */
 async function trySkippedMessageKeysHE(
     state: DRState,
     message: RatchetMessageHE,
-    associatedData?: Uint8Array
+    associatedData: Uint8Array
 ): Promise<[Uint8Array, DRState] | null> {
     for (const [keyId, skippedKey] of state.skippedMessageKeys.entries()) {
-        // Signal Spec: Versuche Header mit dem gespeicherten Header Key zu entschlüsseln
-        const header = await decryptHeader(skippedKey.headerKey, message.encryptedHeader);
+        const header = decryptHeader(skippedKey.headerKey, message.header);
+        if (!header) {
+            continue;
+        }
+        const expectedKeyId = skippedKeyId(skippedKey.headerKey, header.n);
+        if (expectedKeyId !== keyId) {
+            continue;
+        }
+        try {
+            const plaintext = await decryptMessageContent(
+                skippedKey.messageKey,
+                message.ciphertext,
+                message.header,
+                associatedData
+            );
 
-        if (header) {
-            // Prüfe ob die Message Number zum Key-ID passt
-            const expectedKeyId = `${uint8ArrayToBase64(skippedKey.headerKey)}:${header.n}`;
-            if (expectedKeyId === keyId) {
-                try {
-                    const plaintext = await decryptMessageContent(
-                        skippedKey.messageKey,
-                        message.ciphertext,
-                        message.encryptedHeader,
-                        associatedData
-                    );
-
-                    const newSkippedKeys = new Map(state.skippedMessageKeys);
-                    newSkippedKeys.delete(keyId);
-
-                    const newState: DRState = {
-                        ...state,
-                        skippedMessageKeys: newSkippedKeys
-                    };
-
-                    return [plaintext, newState];
-                } catch {
-                    // Entschlüsselung fehlgeschlagen, versuche nächsten Key
-                }
-            }
+            const newSkippedKeys = new Map(state.skippedMessageKeys);
+            newSkippedKeys.delete(keyId);
+            return [plaintext, {...state, skippedMessageKeys: newSkippedKeys}];
+        } catch {
+            // try next key
         }
     }
-
     return null;
 }
 
 /**
- * Überspringt fehlende Message Keys und speichert sie für spätere Out-of-Order Entschlüsselung (SkipMessageKeysHE)
+ * SkipMessageKeysHE: derives and stores message keys up to `until` so that
+ * delayed out-of-order messages can still be decrypted.
+ * @throws TooManySkippedMessagesError when more than MAX_SKIP keys would be skipped
  *
- * @param state - Aktueller Double Ratchet State
- * @param until - Message Number bis zu der übersprungen werden soll (exklusiv)
- * @returns Neuer State mit gespeicherten skipped keys und aktualisierter Receiving Number
- * @throws {Error} Wenn zu viele Messages übersprungen werden müssen (> MAX_SKIP)
- *
- * @remarks
- * Diese Funktion wird verwendet wenn eine Nachricht mit höherer Message Number empfangen wird.
- * Alle Message Keys dazwischen werden generiert und gespeichert, falls diese Nachrichten
- * später noch ankommen (Out-of-Order Delivery).
- *
- * MAX_SKIP = 1000 verhindert DoS-Attacken durch künstlich hohe Message Numbers.
+ * Internal; exported for tests only (not part of the public index API).
  */
-async function skipMessageKeysHE(state: DRState, until: number): Promise<DRState> {
-    // Falls nichts zu überspringen ist, direkt zurückgeben
-    if (state.messageNumbers.receiving >= until) {
-        return state;
+export async function skipMessageKeysHE(state: DRState, until: number): Promise<DRState> {
+    // Spec 4.6/8.4: enforce MAX_SKIP before any other check
+    if (state.messageNumbers.receiving + MAX_SKIP < until) {
+        throw new TooManySkippedMessagesError();
     }
 
-    // Nur skippen wenn Chain Key existiert (CKr != None)
-    if (!state.receivingChainKey) {
+    if (state.messageNumbers.receiving >= until || !state.receivingChainKey) {
         return state;
-    }
-
-    const maxSkip = 1000;
-
-    if (state.messageNumbers.receiving + maxSkip < until) {
-        throw new Error(`Too many skipped messages: ${until - state.messageNumbers.receiving} > ${maxSkip}`);
     }
 
     let currentChainKey = state.receivingChainKey;
@@ -413,13 +301,18 @@ async function skipMessageKeysHE(state: DRState, until: number): Promise<DRState
     while (state.messageNumbers.receiving < until) {
         const [newChainKey, messageKey] = await deriveMessageKey(currentChainKey);
 
-        // Signal Spec Section 4: Speichere mit Header Key als Teil des Index
-        const keyId = `${uint8ArrayToBase64(currentHKr!)}:${state.messageNumbers.receiving}`;
+        const keyId = skippedKeyId(currentHKr!, state.messageNumbers.receiving);
         newSkippedKeys.set(keyId, {
             headerKey: currentHKr!,
             messageKey: messageKey,
             timestamp: Date.now()
         });
+
+        // MAX_SKIPPED_TOTAL: evict the oldest entry (Map preserves insertion order)
+        while (newSkippedKeys.size > MAX_SKIPPED_TOTAL) {
+            const oldestKey = newSkippedKeys.keys().next().value!;
+            newSkippedKeys.delete(oldestKey);
+        }
 
         currentChainKey = newChainKey;
         state = {
@@ -438,28 +331,7 @@ async function skipMessageKeysHE(state: DRState, until: number): Promise<DRState
     };
 }
 
-/**
- * Konkateniert zwei Uint8Arrays zu einem neuen Array
- *
- * @param a - Erstes Array
- * @param b - Zweites Array
- * @returns Neues Array mit Inhalt von a gefolgt von b
- */
-function concatArrays(a: Uint8Array, b: Uint8Array): Uint8Array {
-    const result = new Uint8Array(a.length + b.length);
-    result.set(a);
-    result.set(b, a.length);
-    return result;
+/** Map key of a skipped message key: base64(header key) + ":" + message number. */
+function skippedKeyId(headerKey: Uint8Array, n: number): string {
+    return `${toBase64(headerKey)}:${n}`;
 }
-
-/**
- * Konvertiert ein Uint8Array zu Base64-String für Map-Keys
- */
-function uint8ArrayToBase64(bytes: Uint8Array): string {
-    let binary = '';
-    for (let i = 0; i < bytes.length; i++) {
-        binary += String.fromCharCode(bytes[i]);
-    }
-    return btoa(binary);
-}
-

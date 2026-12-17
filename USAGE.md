@@ -1,172 +1,163 @@
-# Verwendungsanleitungen
+# Usage & API Reference
 
-Diese Datei erklärt verschiedene Szenarien, wie du die Signal Protocol React Library verwenden kannst.
+All byte fields in memory are `Uint8Array`. Strings appear only at the
+boundary: serialized objects (standard padded base64 inside JSON) and wire
+DTOs.
 
----
+## Key generation
 
-## 📋 Inhaltsverzeichnis
-
-1. [Szenario 1: Lokale Entwicklung im Projekt](#szenario-1-lokale-entwicklung-im-projekt)
-2. [Szenario 2: In ein anderes Projekt einbinden](#szenario-2-in-ein-anderes-projekt-einbinden)
-3. [Szenario 3: React Native Integration](#szenario-3-react-native-integration)
-4. [Szenario 4: Web App Integration](#szenario-4-web-app-integration)
-5. [Szenario 5: Node.js Backend](#szenario-5-nodejs-backend)
-
----
-
-## React Native Integration
-
-**Wann:** Du baust eine mobile App mit React Native.
-
-### Schritt 1: Library einbinden
-
-```bash
-# In deinem React Native Projekt
-npm install git linkhier
+```ts
+generateIdentity(): Identity                                  // sync
+generateSignedPreKey(identity, id): SignedPreKey              // sync
+generateOneTimePreKeys(startId, count): OneTimePreKey[]       // sync
+generateLastResortKemPreKey(identity, id): Promise<KemPreKey> // async (ML-KEM)
+generateOneTimeKemPreKeys(identity, startId, count): Promise<KemPreKey[]> // async
+toPublicUpload(identity, spk, lastResortKem, otks, kemOtks): PublicKeyUpload // sync
 ```
 
-### Schritt 2: Polyfills installieren (falls nötig)
+`id`/`startId` are unsigned 32-bit integers (`0 .. 0xFFFFFFFF`), app-chosen.
+A single `IdKEM` counter covers the last-resort **and** one-time KEM prekeys —
+the app allocates the ids.
 
-React Native benötigt eventuell Crypto-Polyfills:
+## Handshake
 
-```bash
-npm install react-native-get-random-values
-npm install @react-native-community/async-storage
+```ts
+pqxdhInitiate(identity, bundle: PreKeyBundle, firstPlaintext)
+    : Promise<{session: Session, initialMessage: InitialMessage}>
+// verifies both bundle signatures (InvalidSignatureError),
+// strict-decodes all fields (InvalidSerializedStateError),
+// DH1 = DH(IKA,SPKB), DH2 = DH(EKA,IKB), DH3 = DH(EKA,SPKB), [DH4 = DH(EKA,OPKB)],
+// (CT,SS) = ML-KEM-1024.encap(PQPKB),
+// SK = HKDF-SHA512(0xFF*32 || DH1||DH2||DH3||[DH4]||SS, salt=64*0, info="DIGITAL5_CURVE25519_SHA-512_ML-KEM-1024", 32)
+// RK||HKA||NHKB = HKDF-SHA512(SK, salt=64*0, info="DIGITAL5_DR_INIT", 96)
+// ephemeral secrets are wiped before returning.
+
+pqxdhRespond(identity, keys: ResponderKeys, initialMessage)
+    : Promise<{session, plaintext, usedOneTimePreKeyId?, usedOneTimeKemPreKeyId?}>
+// keys = the app's stored keys matching the message ids; id mismatch,
+// decap or decrypt failure -> DecryptionFailedError (nothing returned).
+// usedOneTimeKemPreKeyId is set only when kemPreKey.lastResort === false;
+// the app MUST delete all returned ids.
 ```
 
-### Schritt 3: Polyfills importieren
+`Session.pendingPreKey` keeps the PQXDH fields; Alice's `encrypt` produces
+`InitialMessage`s until she successfully decrypts a reply, then
+`RatchetMessage`s (spec 7.1). `pqxdhRespond` is only for peers without an
+existing session — otherwise call `decrypt`.
 
-**App.tsx (oder index.js):**
-```typescript
-import 'react-native-get-random-values'; // MUSS vor anderen Imports sein!
+## Messaging
 
-import {
-  generateKeyPair,
-  DR_Init,
-  ratchetEncrypt,
-  ratchetDecrypt
-} from 'signal-protocol-react-lib';
-
-// Rest deiner App...
+```ts
+encrypt(session, plaintext) : Promise<{message: RatchetMessage|InitialMessage, session}>
+decrypt(session, message)   : Promise<{plaintext, session}>
+isInitialMessage(msg), messageType(msg): 'INITIAL'|'RATCHET'
 ```
 
-### Schritt 4: Secure Storage verwenden
+Bob calling `encrypt` before receiving anything throws `SessionNotReadyError`.
+All decrypt failures throw `DecryptionFailedError`; the input session object
+is never mutated.
 
-```typescript
-import AsyncStorage from '@react-native-community/async-storage';
+## Serialization
 
-// State speichern
-async function saveState(state: DRState) {
-  const serialized = JSON.stringify({
-    rootKey: Array.from(state.rootKey),
-    sendingChainKey: Array.from(state.sendingChainKey),
-    // ...
-  });
+```ts
+serializeIdentity / deserializeIdentity
+serializeSignedPreKey / deserializeSignedPreKey
+serializeKemPreKey / deserializeKemPreKey
+serializeOneTimePreKey / deserializeOneTimePreKey
+serializeSession / deserializeSession          // full DRState incl. skipped keys
+serializeMessage / deserializeMessage          // for envelope content
+```
 
-  await AsyncStorage.setItem('dr-state', serialized);
+JSON `{v:1, type:"identity"|"signed-prekey"|"kem-prekey"|"one-time-prekey"|"session"}`;
+messages use `"initial-message"|"ratchet-message"` wrapped in base64(UTF-8(json)).
+Deserialization is strict: wrong `v`/`type`, bad base64, wrong lengths,
+missing/extra-required fields → `InvalidSerializedStateError`.
+
+## Wire contracts (shared with the backend)
+
+```jsonc
+// PublicKeyUpload -> PUT /api/v1/keys (and fields of POST /api/v1/account/register)
+{
+  "identityKey": "<b64 EncodeEC, 33B>",
+  "signedPreKey": {"id": 1, "publicKey": "<b64 EncodeEC>", "signature": "<b64 64B>"},
+  "kemPreKey": {"id": 7, "publicKey": "<b64 EncodeKEM, 1569B>", "signature": "<b64>", "lastResort": true},
+  "oneTimePreKeys": [{"id": 100, "publicKey": "<b64 EncodeEC>"}],
+  "oneTimeKemPreKeys": [{"id": 20, "publicKey": "<b64 EncodeKEM>", "signature": "<b64>"}]
 }
 
-// State laden
-async function loadState(): Promise<DRState | null> {
-  const data = await AsyncStorage.getItem('dr-state');
-  if (!data) return null;
-
-  const parsed = JSON.parse(data);
-  return {
-    rootKey: new Uint8Array(parsed.rootKey),
-    sendingChainKey: new Uint8Array(parsed.sendingChainKey),
-    // ...
-  };
+// PreKeyBundle <- GET /api/v1/keys/{userId}/{deviceId}/bundle
+{
+  "identityKey": "...",
+  "signedPreKey": {"id": 1, "publicKey": "...", "signature": "..."},
+  "kemPreKey": {"id": 7, "publicKey": "...", "signature": "...", "lastResort": false},
+  "oneTimePreKey": {"id": 42, "publicKey": "..."}   // absent or null if none left
 }
+
+// Envelope -> POST /api/v1/messages
+{"recipientUserId": "...", "recipientDeviceId": 1,
+ "type": "INITIAL"|"RATCHET", "content": "<serializeMessage output>"}
 ```
 
-### Beispiel: Secure Chat Component
+## Authentication
 
-```typescript
-import React, { useState, useEffect } from 'react';
-import { View, TextInput, Button, FlatList } from 'react-native';
-import { generateKeyPair, DR_Init, ratchetEncrypt, ratchetDecrypt } from 'signal-protocol-react-lib';
-
-export function SecureChatScreen() {
-  const [state, setState] = useState<DRState | null>(null);
-  const [messages, setMessages] = useState<string[]>([]);
-
-  useEffect(() => {
-    // Initialisiere Double Ratchet
-    initializeChat();
-  }, []);
-
-  async function initializeChat() {
-    const identity = await generateKeyPair();
-    const ephemeral = await generateKeyPair();
-    // ... weitere Initialisierung
-  }
-
-  async function sendMessage(text: string) {
-    if (!state) return;
-
-    const plaintext = new TextEncoder().encode(text);
-    const [encrypted, newState] = await ratchetEncrypt(state, plaintext);
-    setState(newState);
-
-    // Sende verschlüsselte Nachricht an Server...
-  }
-
-  return (
-    <View>
-      {/* Deine UI hier */}
-    </View>
-  );
-}
+```ts
+createAuthToken(identity, userId, nowSeconds?, ttlSeconds = 3600): string
+// b64url({"alg":"XEdDSA","typ":"JWT"}) + "." + b64url({sub,iat,exp})
+// + "." + hex(XEdDSA(IK.priv, ASCII("h.p"))),  ttl <= 86400
 ```
+Send as `Authorization: Bearer <token>`. Registration:
+`POST /api/v1/account/register` with body `{username, ...PublicKeyUpload}`.
+Read the returned user ID (a JSON string by default) and pass it to
+`createAuthToken`. Only device ID `1` is supported. All other routes below
+require a bearer token.
 
----
+## Endpoints (backend contract)
 
-## 🔧 Troubleshooting
+| Method | Path | Purpose |
+|---|---|---|
+| POST | `/api/v1/account/register` | register username + initial `PublicKeyUpload` |
+| PUT | `/api/v1/keys` | initialize prekeys or rotate the signed and last-resort prekeys; account identity is immutable |
+| POST | `/api/v1/keys/one-time` | add one-time EC prekeys + signed one-time KEM prekeys |
+| GET | `/api/v1/keys/count` | remaining one-time EC/KEM counts for the caller |
+| GET | `/api/v1/keys/{userId}/{deviceId}/bundle` | fetch a `PreKeyBundle` (consumes one-time keys atomically) |
+| POST | `/api/v1/messages` | send an envelope |
+| GET | `/api/v1/messages` | fetch pending envelopes |
+| DELETE | `/api/v1/messages/{id}` | acknowledge after the session is persisted |
 
-### Problem: "Module not found"
+Key uploads return `204`. One-time uploads take the `oneTimePreKeys` and
+`oneTimeKemPreKeys` arrays of `PublicKeyUpload` (up to 100 of each);
+`GET /api/v1/keys/count` returns those same field names with numeric counts.
+Allocate increasing key IDs; never reuse an ID for different key material or
+re-upload consumed one-time keys. Bundle fetch consumes one-time keys even if
+the handshake is abandoned; do not prefetch or automatically retry. The server
+returns `429` after 30 successful fetches per requester or 60 per target in a
+one-minute window. Last-resort keys are not consumed.
 
-**Lösung:**
-```bash
-# Stelle sicher, dass Dependencies installiert sind
-npm install
+Message send returns `201` with an `Envelope` (including its `id` and sender).
+The queue returns up to 50 envelopes in ID order; acknowledge each processed
+envelope with `DELETE` (`204`). Only the recipient can read or acknowledge its
+envelopes. The base64 `content` field is capped at 256 KiB.
 
-# Bei npm link Problemen:
-npm unlink signal-protocol-react-lib
-npm link
+### Cross-repository test
 
-# Build erstellen
-npm run build
-```
+Build this repository with `npm ci` and `npm run build`. Set `SIGNAL_LIB_DIR`
+to its absolute path, then run `.\mvnw.cmd -B package` from the Backend
+repository (`./mvnw -B package` on Unix). The opt-in test starts a local
+Spring Boot server on a random port, and two built-library clients register,
+authenticate, exchange ciphertexts, and acknowledge delivery over HTTP.
+To test a disposable server directly, run
+`node scripts/test-backend.mjs http://localhost:8080/api/v1` from this repository.
 
-### Problem: "crypto is not defined" (React Native)
+## Constants
 
-**Lösung:**
-```typescript
-// Importiere Polyfill VOR allen anderen Imports
-import 'react-native-get-random-values';
-```
+`MAX_SKIP = 1000` (per chain), `MAX_SKIPPED_TOTAL = 2000` (per session,
+oldest evicted), `ENCRYPTED_HEADER_LENGTH = 82` (24-byte nonce),
+`EncodeEC = 0x05 || u`, `EncodeKEM = 0x0A || pk`, `AD = EncodeEC(IKA) || EncodeEC(IKB)`.
 
-### Problem: "Cannot find module './src/double-ratchet'"
+## Legacy helpers
 
-**Lösung:**
-```typescript
-// Bei lokaler Entwicklung:
-import { ... } from './src/double-ratchet';
-
-// Bei Package-Installation:
-import { ... } from 'signal-protocol-react-lib';
-```
-
----
-
-## 📚 Weitere Ressourcen
-
-- [Double Ratchet README](./src/double-ratchet/README.md)
-- [X25519 zu Ed25519 Docs](./src/pqxdh/X25519_TO_ED25519.md)
-- [Signal Protocol Specification](https://signal.org/docs/specifications/doubleratchet/)
-
----
-
-**Fragen?** Erstelle ein Issue auf GitHub!
-
+`CryptoInterface` hex helpers (`generateX25519Keys`, `signKey`, `signBytes`,
+`verifySignature`, `verifyBytes`, `stringDiffieHellman`, `stringHKDF`,
+`generateKyberKeyPair`, `encapsulateKyber`, `decapsulateKyber`,
+`HexStringToUInt8Array`, `UInt8ArrayToHexString`) remain exported for backward
+compatibility only.

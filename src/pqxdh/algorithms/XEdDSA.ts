@@ -166,6 +166,11 @@ export function xeddsa_sign(k:Uint8Array, M:Uint8Array, Z:Uint8Array) {
  * @returns boolean - isValid
  */
 export function xeddsa_verify(u:Uint8Array, M:Uint8Array, Signature:Uint8Array) {
+    // Explicit length checks: u must be a 32-byte key, signature 64 bytes (R || s)
+    if (u.length !== 32 || Signature.length !== 64) {
+        return false;
+    }
+
     // Extract R and s from signature, convert u
     const R_encoded = Signature.slice(0, 32);
     const s_bytes = Signature.slice(32, 64);
@@ -199,9 +204,8 @@ export function xeddsa_verify(u:Uint8Array, M:Uint8Array, Signature:Uint8Array) 
         // Convert Uint8Array to hex string for fromHex method
         R_point = ed25519.Point.fromHex(R_hex);
         A_point = ed25519.Point.fromHex(A_hex);
-    } catch (e) {
-        // This happens when the points are not valid
-        console.error("Failed to decode points:", e);
+    } catch {
+        // Points that fail to decode are not on the curve
         return false;
     }
 

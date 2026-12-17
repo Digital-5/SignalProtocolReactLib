@@ -31,9 +31,9 @@ export interface Headerkeys {
  * Signal Spec Section 4: Encrypted Header + Ciphertext
  */
 export interface RatchetMessageHE {
-    /** Verschlüsselter Header */
-    encryptedHeader: Uint8Array;
-    /** Die verschlüsselte Nachricht */
+    /** Encrypted header: nonce(24) || ciphertext+tag (82 bytes) */
+    header: Uint8Array;
+    /** Encrypted message body */
     ciphertext: Uint8Array;
 }
 

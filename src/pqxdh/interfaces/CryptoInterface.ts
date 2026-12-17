@@ -1,16 +1,21 @@
 /*
- * This is the interface for cryptographic operations such as signing and verifying data.
- * All data coming and going from here shall be in hexadecimal string format.
- * Signatures etc... will be done on the raw bytes represented by the hex strings.
+ * Legacy hex-string interface for cryptographic operations, kept for backward
+ * compatibility. The new public API (types/protocol/serialization) works on
+ * Uint8Array and base64; these helpers are unchanged in behaviour.
  */
 
-import {HexStringToUInt8Array, UInt8ArrayToHexString} from "../algorithms/CryptoMath";
-import {xeddsa_sign, xeddsa_verify} from "../algorithms/XEdDSA";
-import {generateX25519KeyPair, deriveSharedSecret} from "../algorithms/X25519";
-import {StringKeyPair} from "../objects/StringKeyPair";
-import {generateKemKeypair, encapsulate, decapsulate} from "../algorithms/Kyber";
-import {HKDF_Func} from "../algorithms/HKDF";
-import {getRandomBytes} from "../../double-ratchet/CryptoUtils";
+import {HexStringToUInt8Array, UInt8ArrayToHexString} from "../algorithms/CryptoMath.js";
+import {xeddsa_sign, xeddsa_verify} from "../algorithms/XEdDSA.js";
+import {generateX25519KeyPair, deriveSharedSecret} from "../algorithms/X25519.js";
+import {generateKemKeypair, encapsulate, decapsulate} from "../algorithms/Kyber.js";
+import {HKDF_Func} from "../algorithms/HKDF.js";
+import {getRandomBytes} from "../../double-ratchet/CryptoUtils.js";
+
+/** Simple hex key pair used by the legacy helpers below. */
+export interface StringKeyPair {
+    publicKey: string;
+    privateKey: string;
+}
 
 export function generateX25519Keys(): StringKeyPair {
     const keyPair = generateX25519KeyPair()
@@ -58,9 +63,6 @@ export function signKey(privateKey: string, toSign: string) {
 /**
  * Sign raw bytes directly (e.g., UTF-8 encoded JWT "header.payload" strings).
  * Unlike signKey which interprets toSign as hex, this signs the exact bytes provided.
- * @param privateKeyHex - X25519 private key as hex string
- * @param data - Raw bytes to sign
- * @returns Signature as hex string
  */
 export function signBytes(privateKeyHex: string, data: Uint8Array): string {
     const privateKeyBytes = HexStringToUInt8Array(privateKeyHex);
@@ -79,11 +81,6 @@ export function verifySignature(publicKey: string, data: string, signature: stri
 
 /**
  * Verify a signature against raw bytes (e.g., UTF-8 encoded JWT "header.payload" strings).
- * Unlike verifySignature which interprets data as hex, this verifies against exact bytes.
- * @param publicKeyHex - X25519 public key as hex string
- * @param data - Raw bytes that were signed
- * @param signatureHex - Signature as hex string
- * @returns true if the signature is valid
  */
 export function verifyBytes(publicKeyHex: string, data: Uint8Array, signatureHex: string): boolean {
     const publicKeyBytes = HexStringToUInt8Array(publicKeyHex);
@@ -99,7 +96,7 @@ export async function stringDiffieHellman(privateKey: string, publicKey: string)
     return sharedSecretHex;
 }
 
-export async function stringHKDF(input: string): Promise<Uint8Array> {
+export function stringHKDF(input: string): Uint8Array {
     const hex = HexStringToUInt8Array(input);
     return HKDF_Func(hex);
 }
