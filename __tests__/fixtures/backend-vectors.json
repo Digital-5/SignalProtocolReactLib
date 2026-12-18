@@ -1,0 +1,9 @@
+{
+  "_comment": "Cross-check vectors for the Java backend. Regenerate the full file (including a live JWT) with: node scripts/gen-backend-vectors.mjs",
+  "xeddsaSignature": {
+    "identityKey": "a3bd3fb554f9c36f49df567f069be85aebc0da4b9dfb27340fd835eda8fe152c",
+    "message": "48656c6c6f204469676974616c35",
+    "signature": "c6eb465bab7b3af1f680e184c5ce16115122cb6d535d545a89e7de5d6bf60c834d65c0704f66702363f416d903a9dec8c256a172c4ab05eb98f363744c573f05"
+  },
+  "jwt": null
+}
