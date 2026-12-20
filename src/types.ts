@@ -5,6 +5,7 @@
  */
 
 import type {DRState} from './double-ratchet/DR_Interfaces.js';
+import type {RatchetSuite} from './ratchet-adapter.js';
 
 /** X25519 identity key pair (used for DH and XEdDSA). Private key is clamped. */
 export interface Identity {
@@ -69,11 +70,13 @@ export interface InitialMessage {
 /** An established session with one peer device. */
 export interface Session {
     version: 1;
+    /** Ratchet algorithm suite (defaults to DR_HE_V1 when omitted). */
+    suite?: RatchetSuite;
     /** Associated data: EncodeEC(IKA) || EncodeEC(IKB), 66 bytes. */
     ad: Uint8Array;
     /** Peer's identity public key (raw 32-byte u). */
     remoteIdentityKey: Uint8Array;
-    /** Double Ratchet state (opaque; treat as internal). */
+    /** Ratchet state (opaque; treat as internal). */
     state: DRState;
     /** PQXDH fields still to attach; null once a reply was received. */
     pendingPreKey: PendingPreKey | null;

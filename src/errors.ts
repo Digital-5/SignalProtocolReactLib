@@ -42,3 +42,35 @@ export class SessionNotReadyError extends Error {
         this.name = 'SessionNotReadyError';
     }
 }
+
+/** Thrown when a zero-knowledge proof fails verification. */
+export class InvalidProofError extends Error {
+    constructor(message = 'Invalid zero-knowledge proof') {
+        super(message);
+        this.name = 'InvalidProofError';
+    }
+}
+
+/** Thrown when an anonymous credential has expired or is outside its redemption window. */
+export class CredentialExpiredError extends Error {
+    constructor(message = 'Credential expired') {
+        super(message);
+        this.name = 'CredentialExpiredError';
+    }
+}
+
+/** Thrown when a group ciphertext fails deterministic validation or decryption. */
+export class InvalidCiphertextError extends Error {
+    constructor(message = 'Invalid group ciphertext') {
+        super(message);
+        this.name = 'InvalidCiphertextError';
+    }
+}
+
+/** Thrown when group membership or profile-key decryption fails. */
+export class GroupDecryptionError extends Error {
+    constructor(message = 'Group decryption failed') {
+        super(message);
+        this.name = 'GroupDecryptionError';
+    }
+}

@@ -31,11 +31,9 @@ import {generateX25519KeyPair} from './pqxdh/algorithms/X25519.js';
 import {deriveSharedSecret, getRandomBytes} from './double-ratchet/CryptoUtils.js';
 import {xeddsa_sign, xeddsa_verify} from './pqxdh/algorithms/XEdDSA.js';
 import {concatenateUint8Arrays, stringToUint8Array} from './pqxdh/algorithms/CryptoMath.js';
-import {DR_Init_HE} from './double-ratchet/DR_Init_HE.js';
-import {ratchetEncryptHE, ratchetDecryptHE} from './double-ratchet/DR_Ratchet_HE.js';
+import {drHeAdapter} from './ratchet-adapter.js';
 
 const PQXDH_INFO = 'DIGITAL5_CURVE25519_SHA-512_ML-KEM-1024';
-const DR_INIT_INFO = 'DIGITAL5_DR_INIT';
 const ZERO_SALT_64 = new Uint8Array(64);
 const FF_PREFIX_32 = new Uint8Array(32).fill(0xFF);
 
@@ -250,13 +248,11 @@ function decodePrefixed(b64: unknown, prefix: number, totalLength: number, field
     return bytes.slice(1);
 }
 
-async function deriveRatchetInit(
+async function derivePQXDHSecret(
     ss: Uint8Array, dhPairs: ReadonlyArray<readonly [Uint8Array, Uint8Array]>
-): Promise<[Uint8Array, Uint8Array, Uint8Array]> {
+): Promise<Uint8Array> {
     const ikm = new Uint8Array(32 + 32 * dhPairs.length + ss.length);
     ikm.set(FF_PREFIX_32);
-    let sk: Uint8Array | undefined;
-    let drInit: Uint8Array | undefined;
     try {
         for (let i = 0; i < dhPairs.length; i++) {
             const dh = await deriveSharedSecret(...dhPairs[i]);
@@ -264,14 +260,10 @@ async function deriveRatchetInit(
             dh.fill(0);
         }
         ikm.set(ss, 32 + 32 * dhPairs.length);
-        sk = hkdf(sha512, ikm, ZERO_SALT_64, TEXT_ENCODER.encode(PQXDH_INFO), 32);
-        drInit = hkdf(sha512, sk, ZERO_SALT_64, TEXT_ENCODER.encode(DR_INIT_INFO), 96);
-        return [drInit.slice(0, 32), drInit.slice(32, 64), drInit.slice(64, 96)];
+        return hkdf(sha512, ikm, ZERO_SALT_64, TEXT_ENCODER.encode(PQXDH_INFO), 32);
     } finally {
         ss.fill(0);
         ikm.fill(0);
-        sk?.fill(0);
-        drInit?.fill(0);
     }
 }
 
@@ -310,30 +302,24 @@ export async function pqxdhInitiate(
     ];
     if (opk) dhPairs.push([EK.privateKey, opk.publicKey]);
     let CT: Uint8Array;
-    let init: [Uint8Array, Uint8Array, Uint8Array];
+    let sk: Uint8Array | undefined;
+    let state;
     try {
         const [ciphertext, ss] = await new MlKem1024().encap(PQPKB);
         CT = ciphertext;
-        init = await deriveRatchetInit(ss, dhPairs);
+        sk = await derivePQXDHSecret(ss, dhPairs);
+        state = await drHeAdapter.initAliceFromSK(sk, SPKB);
     } finally {
         EK.privateKey.fill(0);
+        sk?.fill(0);
     }
-    const [RK, HKA, NHKB] = init;
 
     // AD = EncodeEC(IKA) || EncodeEC(IKB)
     const ad = concatenateUint8Arrays([encodeEC(identity.publicKey), encodeEC(IKB)]);
 
-    // RatchetInitAliceHE(RK, DHr = SPKB, HKs = HKA, NHKr = NHKB); DHs generated internally
-    const state = await DR_Init_HE({
-        role: 'alice',
-        rootKey: RK,
-        theirRatchetPublicKey: SPKB,
-        headerKey: HKA,
-        nextReceivingHeaderKey: NHKB,
-    });
-
     let session: Session = {
         version: 1,
+        suite: drHeAdapter.suite,
         ad,
         remoteIdentityKey: IKB,
         state,
@@ -348,7 +334,7 @@ export async function pqxdhInitiate(
     };
 
     // Encrypt the first plaintext
-    const [ratchetMessage, newState] = await ratchetEncryptHE(state, firstPlaintext, ad);
+    const [ratchetMessage, newState] = await drHeAdapter.encrypt(state, firstPlaintext, ad);
     session = {...session, state: newState};
 
     const initialMessage: InitialMessage = {
@@ -415,31 +401,29 @@ export async function pqxdhRespond(
         ];
         if (opk) dhPairs.push([opk.privateKey, EKA]);
         const ss = await kem.decap(initialMessage.kemCiphertext, keys.kemPreKey.privateKey);
-        const [RK, HKA, NHKB] = await deriveRatchetInit(ss, dhPairs);
+        const sk = await derivePQXDHSecret(ss, dhPairs);
+        let state;
+        try {
+            state = await drHeAdapter.initBobFromSK(sk, {
+                publicKey: keys.signedPreKey.publicKey,
+                privateKey: keys.signedPreKey.privateKey,
+            });
+        } finally {
+            sk.fill(0);
+        }
 
         const ad = concatenateUint8Arrays([encodeEC(IKA), encodeEC(identity.publicKey)]);
 
-        // RatchetInitBobHE(RK, DHs = SPKB, NHKs = NHKB, NHKr = HKA)
-        const state = await DR_Init_HE({
-            role: 'bob',
-            rootKey: RK,
-            ourRatchetKeyPair: {
-                publicKey: keys.signedPreKey.publicKey,
-                privateKey: keys.signedPreKey.privateKey,
-            },
-            nextSendingHeaderKey: NHKB,
-            nextReceivingHeaderKey: HKA,
-        });
-
         const session: Session = {
             version: 1,
+            suite: drHeAdapter.suite,
             ad,
             remoteIdentityKey: IKA,
             state,
             pendingPreKey: null,
         };
 
-        const [plaintext, newState] = await ratchetDecryptHE(state, initialMessage.message, ad);
+        const [plaintext, newState] = await drHeAdapter.decrypt(state, initialMessage.message, ad);
 
         return {
             session: {...session, state: newState},
@@ -482,7 +466,7 @@ export async function encrypt(
     session: Session,
     plaintext: Uint8Array
 ): Promise<{message: RatchetMessage | InitialMessage; session: Session}> {
-    const [ratchetMessage, newState] = await ratchetEncryptHE(session.state, plaintext, session.ad);
+    const [ratchetMessage, newState] = await drHeAdapter.encrypt(session.state, plaintext, session.ad);
     const newSession: Session = {...session, state: newState};
 
     if (session.pendingPreKey) {
@@ -526,9 +510,116 @@ export async function decrypt(
         ratchetMessage = msg;
     }
 
-    const [plaintext, newState] = await ratchetDecryptHE(session.state, ratchetMessage, session.ad);
+    const [plaintext, newState] = await drHeAdapter.decrypt(session.state, ratchetMessage, session.ad);
     const newSession: Session = {...session, state: newState, pendingPreKey: null};
     return {plaintext, session: newSession};
+}
+
+/**
+ * Deterministic tie-breaker for simultaneous (crossed) PQXDH initiations:
+ * the peer with the lexicographically smaller 32-byte X25519 identity public
+ * key keeps its initiated session as primary so both sides converge to the same
+ * session after a single round-trip.
+ */
+export function isOurInitiationPreferred(
+    ourIdentityPublicKey: Uint8Array,
+    peerIdentityPublicKey: Uint8Array
+): boolean {
+    const len = Math.min(ourIdentityPublicKey.length, peerIdentityPublicKey.length);
+    for (let i = 0; i < len; i++) {
+        if (ourIdentityPublicKey[i] !== peerIdentityPublicKey[i]) {
+            return ourIdentityPublicKey[i] < peerIdentityPublicKey[i];
+        }
+    }
+    return false;
+}
+
+export interface ReceivePeerResult {
+    plaintext: Uint8Array;
+    primarySession: Session;
+    secondarySession: Session | null;
+    usedOneTimePreKeyId?: number;
+    usedOneTimeKemPreKeyId?: number;
+}
+
+/**
+ * Receives an incoming message from a peer, transparently handling:
+ * 1. Normal decryption on the primary session (clears secondary once primary receives).
+ * 2. Fallback decryption on a retained secondary session (in-flight crossed messages).
+ * 3. Fresh or crossed InitialMessage handshakes via pqxdhRespond with deterministic
+ *    primary/secondary convergence.
+ */
+export async function receivePeerMessage(
+    identity: Identity,
+    primarySession: Session | null,
+    secondarySession: Session | null,
+    msg: RatchetMessage | InitialMessage,
+    resolveResponderKeys: (initial: InitialMessage) => Promise<ResponderKeys> | ResponderKeys
+): Promise<ReceivePeerResult> {
+    if (primarySession) {
+        try {
+            const res = await decrypt(primarySession, msg);
+            return {
+                plaintext: res.plaintext,
+                primarySession: res.session,
+                secondarySession,
+            };
+        } catch (e) {
+            if (!(e instanceof DecryptionFailedError)) {
+                throw e;
+            }
+        }
+    }
+
+    if (secondarySession) {
+        try {
+            const res = await decrypt(secondarySession, msg);
+            return {
+                plaintext: res.plaintext,
+                primarySession: primarySession ?? res.session,
+                secondarySession: primarySession ? res.session : null,
+            };
+        } catch (e) {
+            if (!(e instanceof DecryptionFailedError)) {
+                throw e;
+            }
+        }
+    }
+
+    if (!isInitialMessage(msg)) {
+        throw new DecryptionFailedError();
+    }
+
+    const keys = await resolveResponderKeys(msg);
+    const responded = await pqxdhRespond(identity, keys, msg);
+
+    if (!primarySession) {
+        return {
+            plaintext: responded.plaintext,
+            primarySession: responded.session,
+            secondarySession,
+            usedOneTimePreKeyId: responded.usedOneTimePreKeyId,
+            usedOneTimeKemPreKeyId: responded.usedOneTimeKemPreKeyId,
+        };
+    }
+
+    // Crossed INITIAL: both peers initiated concurrently.
+    if (isOurInitiationPreferred(identity.publicKey, msg.identityKey)) {
+        return {
+            plaintext: responded.plaintext,
+            primarySession,
+            secondarySession: responded.session,
+            usedOneTimePreKeyId: responded.usedOneTimePreKeyId,
+            usedOneTimeKemPreKeyId: responded.usedOneTimeKemPreKeyId,
+        };
+    }
+    return {
+        plaintext: responded.plaintext,
+        primarySession: responded.session,
+        secondarySession: primarySession,
+        usedOneTimePreKeyId: responded.usedOneTimePreKeyId,
+        usedOneTimeKemPreKeyId: responded.usedOneTimeKemPreKeyId,
+    };
 }
 
 function constantTimeEquals(a: Uint8Array, b: Uint8Array): boolean {

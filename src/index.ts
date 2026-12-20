@@ -23,6 +23,8 @@ export {
     decrypt,
     isInitialMessage,
     messageType,
+    isOurInitiationPreferred,
+    receivePeerMessage,
     createAuthToken,
     fingerprint,
     encodeEC,
@@ -53,8 +55,14 @@ export {
     serializeMessage,
     deserializeMessage,
 } from './serialization.js';
+export {drHeAdapter} from './ratchet-adapter.js';
+export type {RatchetSuite, RatchetAdapter} from './ratchet-adapter.js';
+export {encodeInnerFrame, decodeInnerFrame} from './frames.js';
+export type {InnerFrame} from './frames.js';
+export type {ReceivePeerResult} from './protocol.js';
 export {MAX_SKIP, MAX_SKIPPED_TOTAL} from './double-ratchet/DR_Ratchet_HE.js';
 export {ENCRYPTED_HEADER_LENGTH} from './double-ratchet/HeaderEncryption.js';
+export * from './groups/index.js';
 
 // Legacy hex helpers (backward compatibility only)
 export {
