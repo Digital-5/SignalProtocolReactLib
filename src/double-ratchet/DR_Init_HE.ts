@@ -1,88 +1,95 @@
-import {KeyPair, deriveSharedSecret} from './CryptoUtils';
-import {DRState, SkippedMessageKey} from './DR_Interfaces';
-import {HKDF} from './HKDF';
-
-//Das bekomme ich von PQXDH
-export interface DRInitParamsHE {
-    rootKey: Uint8Array; //SharedSecret from PQXDH 32 bit
-    ourRatchetKeyPair: KeyPair; // One-Time Keypair used in PQXDH X25519
-    theirRatchetPublicKey: Uint8Array; // Ephemeral key from sender PQXDH
-    HeaderKey: Uint8Array; // Initial shared secret (32 bytes) von PQXDH - für Initiator: sendingHeaderKey, für Responder: nextSendingHeaderKey
-    nextReceivingHeaderKey: Uint8Array; // Initial shared secret (32 bytes) von PQXDH - für beide: der receiving header key
-    isInitiator: boolean;
-}
+import {KeyPair, deriveSharedSecret, generateKeyPair} from './CryptoUtils.js';
+import {DRState, SkippedMessageKey} from './DR_Interfaces.js';
+import {HKDF} from './HKDF.js';
 
 /**
- * Initialisiert einen Double Ratchet State mit Header Encryption
- * Signal Protocol Specification Section 4.4 als ob das jemand nachschlagen wuerde...
+ * Parameters for DR_Init_HE, discriminated by role.
+ * Alice MUST NOT supply her initial ratchet key pair (spec 4.4/7.1): it is
+ * generated internally via GENERATE_DH().
+ */
+export interface DRInitAliceHEParams {
+    role: 'alice';
+    /** Root key from PQXDH (RK), 32 bytes. */
+    rootKey: Uint8Array;
+    /** Bob's ratchet public key DHr (= SPKB), 32 bytes. */
+    theirRatchetPublicKey: Uint8Array;
+    /** Alice's header key HKs (= HKA from PQXDH), 32 bytes. */
+    headerKey: Uint8Array;
+    /** Alice's next receiving header key NHKr (= NHKB from PQXDH), 32 bytes. */
+    nextReceivingHeaderKey: Uint8Array;
+}
+
+export interface DRInitBobHEParams {
+    role: 'bob';
+    /** Root key from PQXDH (RK), 32 bytes. */
+    rootKey: Uint8Array;
+    /** Bob's ratchet key pair DHs (= SPKB key pair). */
+    ourRatchetKeyPair: KeyPair;
+    /** Bob's next sending header key NHKs (= NHKB from PQXDH), 32 bytes. */
+    nextSendingHeaderKey: Uint8Array;
+    /** Bob's next receiving header key NHKr (= HKA from PQXDH), 32 bytes. */
+    nextReceivingHeaderKey: Uint8Array;
+}
+
+export type DRInitParamsHE = DRInitAliceHEParams | DRInitBobHEParams;
+
+/**
+ * Initialises a Double Ratchet state with header encryption.
+ * Signal Protocol Specification Section 4.4 (RatchetInitAliceHE / RatchetInitBobHE).
  */
 export async function DR_Init_HE(params: DRInitParamsHE): Promise<DRState> {
     const skippedKeys = new Map<string, SkippedMessageKey>();
 
-    if (params.isInitiator) {
-        // Alice initialisiert - Signal Spec Section 4.4 RatchetInitAliceHE
-        // Alice generiert ihre DH Keys und führt DH mit Bob's Public Key durch
+    if (params.role === 'alice') {
+        // RatchetInitAliceHE: Alice generates her own ratchet key pair internally
+        const ourRatchetKeyPair = await generateKeyPair();
         const dhOutput = await deriveSharedSecret(
-            params.ourRatchetKeyPair.privateKey,
+            ourRatchetKeyPair.privateKey,
             params.theirRatchetPublicKey
         );
 
-        const [RK, CKs, NHKs] = await KDF_RK_HE(params.rootKey, dhOutput); // gibt den rootkey chainkey und nextsendingheaderkey zurück
+        const [RK, CKs, NHKs] = await KDF_RK_HE(params.rootKey, dhOutput);
+        dhOutput.fill(0);
 
-        const state: DRState = { //todo update!
+        return {
             rootKey: RK,
             sendingChainKey: CKs,
-            receivingChainKey: null, // Signal Spec: CKr = None (wird beim ersten Empfang gesetzt)
-            ourEphemeralKeyPair: params.ourRatchetKeyPair,
+            receivingChainKey: null, // CKr = None until first received message
+            ourEphemeralKeyPair: ourRatchetKeyPair,
             theirEphemeralPublicKey: params.theirRatchetPublicKey,
-            messageNumbers: {
-                sending: 0,
-                receiving: 0
-            },
+            messageNumbers: {sending: 0, receiving: 0},
             pn: 0,
             skippedMessageKeys: skippedKeys,
             HeaderKeys: {
-                sendingHeaderKey: params.HeaderKey,
+                sendingHeaderKey: params.headerKey,       // HKs = HKA
                 sendingNextHeaderKey: NHKs,
-                receivingHeaderKey: null, //null da sie erst wenn das gegenüber antwortet es braucht
-                receivingNextHeaderKey: params.nextReceivingHeaderKey,
+                receivingHeaderKey: null,                 // HKr = None
+                receivingNextHeaderKey: params.nextReceivingHeaderKey, // NHKr = NHKB
             }
         };
-
-        return state;
-    } else {
-        // Bob initialisiert - Signal Spec Section 4.4 RatchetInitBobHE
-        // Signal Spec: Bob's NHKr = Alice's HKs (wird als nextReceivingHeaderKey übergeben)
-        //             Bob's NHKs = shared_nhkb (wird als sendingHeaderKey übergeben)
-        const state: DRState = {
-            rootKey: params.rootKey,
-            sendingChainKey: null, // Signal Spec: CKs = None (wird beim ersten DH Ratchet Step gesetzt)
-            receivingChainKey: null, // Signal Spec: CKr = None (wird beim ersten DH Ratchet Step gesetzt)
-            ourEphemeralKeyPair: params.ourRatchetKeyPair,
-            theirEphemeralPublicKey: params.theirRatchetPublicKey,
-            messageNumbers: {
-                sending: 0,
-                receiving: 0
-            },
-            pn: 0,
-            skippedMessageKeys: skippedKeys,
-            HeaderKeys: {
-                sendingHeaderKey: null, // Signal Spec: HKs = None (wird beim ersten DH Ratchet Step gesetzt)
-                sendingNextHeaderKey: params.HeaderKey, // NHKs = shared_nhkb
-                receivingHeaderKey: null, // Signal Spec: HKr = None todo rausfinden warum die beiden leer sind
-                receivingNextHeaderKey: params.nextReceivingHeaderKey // NHKr = shared_hka (Alice's HKs)
-            }
-        };
-
-        return state;
     }
+
+    // RatchetInitBobHE: DHs = SPKB key pair, DHr stays unset until Alice's first reply
+    return {
+        rootKey: params.rootKey,
+        sendingChainKey: null,    // CKs = None until first DH ratchet step
+        receivingChainKey: null,  // CKr = None until first DH ratchet step
+        ourEphemeralKeyPair: params.ourRatchetKeyPair,
+        theirEphemeralPublicKey: new Uint8Array(32), // DHr = None (unused before first ratchet)
+        messageNumbers: {sending: 0, receiving: 0},
+        pn: 0,
+        skippedMessageKeys: skippedKeys,
+        HeaderKeys: {
+            sendingHeaderKey: null,                        // HKs = None
+            sendingNextHeaderKey: params.nextSendingHeaderKey,   // NHKs = NHKB
+            receivingHeaderKey: null,                      // HKr = None
+            receivingNextHeaderKey: params.nextReceivingHeaderKey // NHKr = HKA
+        }
+    };
 }
 
-// KDF_RK_HE für Header Encryption
+// KDF_RK_HE: HKDF-SHA512 keyed by RK over the DH output -> RK || CK || NHK
 async function KDF_RK_HE(rk: Uint8Array, dhOutput: Uint8Array): Promise<[Uint8Array, Uint8Array, Uint8Array]> {
-    // Verwende HKDF mit SHA-512 zur Ableitung von RK, CK und NHK
-    // Signal Spec: KDF keyed by RK with DH output as input
     const hkdf = new HKDF('SHA-512');
     return hkdf.deriveKeysHE(rk, dhOutput);
 }
-

@@ -1,108 +1,100 @@
 /**
- * Header Encryption für Double Ratchet
- * Implementiert Signal Protocol Specification Section 4
+ * Header Encryption for the Double Ratchet
+ * Implements Signal Protocol Specification Section 4
  * https://signal.org/docs/specifications/doubleratchet/
+ *
+ * HENCRYPT/HDECRYPT use XChaCha20-Poly1305 with a 192-bit random nonce:
+ * header keys are reused across many messages, so the spec requires either a
+ * stateful nonce or a random nonce with >= 128 bits of entropy.
  */
 
-import {MessageHeader} from './DR_Interfaces';
-import {aesGcmEncrypt, aesGcmDecrypt} from './CryptoUtils';
+import {xchacha20poly1305} from '@noble/ciphers/chacha.js';
+import {MessageHeader} from './DR_Interfaces.js';
+import {getRandomBytes} from './CryptoUtils.js';
+
+/** Header plaintext layout: u16 dhLen || dh || u32 pn || u32 n (dh is always 32 bytes). */
+const HEADER_PLAINTEXT_LENGTH = 2 + 32 + 4 + 4; // 42
+/** nonce(24) || header plaintext(42) || tag(16) */
+export const ENCRYPTED_HEADER_LENGTH = 24 + HEADER_PLAINTEXT_LENGTH + 16; // 82
 
 /**
- * Verschlüsselt einen Message Header mit AES-256-GCM
- * Signal Spec Section 4.2: HENCRYPT(hk, plaintext)
- *
- * @param headerKey - Der Header Key für die Verschlüsselung (32 Bytes)
- * @param header - Der zu verschlüsselnde Header
- * @returns Verschlüsselter Header (inkl. IV)
+ * Encrypts a message header (HENCRYPT).
+ * @param headerKey 32-byte header key
+ * @param header the plaintext header
+ * @returns nonce || ciphertext || tag (82 bytes)
  */
-export async function encryptHeader(
+export function encryptHeader(
     headerKey: Uint8Array,
     header: MessageHeader
-): Promise<Uint8Array> {
-    // Serialisiere Header zu Bytes
+): Uint8Array {
+    if (headerKey.length !== 32) {
+        throw new Error(`XChaCha20-Poly1305 requires a 32-byte key, got ${headerKey.length}`);
+    }
     const headerBytes = serializeHeaderForEncryption(header);
+    const nonce = getRandomBytes(24);
+    const cipher = xchacha20poly1305(headerKey, nonce);
+    const ciphertext = cipher.encrypt(headerBytes);
 
-    // Verschlüssele Header mit AES-256-GCM
-    // Signal Spec: "AEAD nonce must either be stateful non-repeating value,
-    // or must be random non-repeating value chosen with at least 128 bits of entropy"
-    const encryptedHeader = aesGcmEncrypt(headerKey, headerBytes);
-
-    return encryptedHeader;
-}
-
-/**
- * Entschlüsselt einen verschlüsselten Message Header
- * Signal Spec Section 4.2: HDECRYPT(hk, ciphertext)
- *
- * @param headerKey - Der Header Key für die Entschlüsselung (32 Bytes)
- * @param encryptedHeader - Der verschlüsselte Header (inkl. IV)
- * @returns Entschlüsselter Header oder null bei Fehler
- */
-export async function decryptHeader(
-    headerKey: Uint8Array | null,
-    encryptedHeader: Uint8Array
-): Promise<MessageHeader | null> {
-    // Signal Spec: "If authentication fails, or if the header key hk is empty (None), returns None"
-    if (!headerKey) {
-        return null;
-    }
-
-    try {
-        // Entschlüssele Header mit AES-256-GCM
-        const plaintext = aesGcmDecrypt(headerKey, encryptedHeader);
-
-        // Deserialisiere Header
-        return deserializeHeaderFromEncryption(plaintext);
-    } catch {
-        // Signal Spec: "If authentication fails ... returns None"
-        return null;
-    }
-}
-
-/**
- * Serialisiert einen Message Header zu Bytes für Verschlüsselung
- * Format: dh_length(2) + dh + pn(4) + n(4)
- */
-function serializeHeaderForEncryption(header: MessageHeader): Uint8Array {
-    const MAX_UINT32 = 0xFFFFFFFF;
-    if (header.n >= MAX_UINT32) {
-        throw new Error(`Message counter n overflow: ${header.n} >= 2^32`);
-    }
-    if (header.pn >= MAX_UINT32) {
-        throw new Error(`Previous chain counter pn overflow: ${header.pn} >= 2^32`);
-    }
-
-    const dhLength = header.dh.length;
-    const result = new Uint8Array(2 + dhLength + 4 + 4);
-    const view = new DataView(result.buffer);
-
-    // DH Public Key Länge (2 Bytes)
-    view.setUint16(0, dhLength, false);
-    // DH Public Key
-    result.set(header.dh, 2);
-    // PN (4 Bytes)
-    view.setUint32(2 + dhLength, header.pn, false);
-    // N (4 Bytes)
-    view.setUint32(2 + dhLength + 4, header.n, false);
-
+    const result = new Uint8Array(nonce.length + ciphertext.length);
+    result.set(nonce, 0);
+    result.set(ciphertext, nonce.length);
     return result;
 }
 
 /**
- * Deserialisiert einen Message Header von Bytes
+ * Decrypts an encrypted message header (HDECRYPT).
+ * @returns the header, or null if the key is empty or authentication fails
  */
-function deserializeHeaderFromEncryption(data: Uint8Array): MessageHeader {
-    const view = new DataView(data.buffer, data.byteOffset, data.byteLength);
+export function decryptHeader(
+    headerKey: Uint8Array | null,
+    encryptedHeader: Uint8Array
+): MessageHeader | null {
+    // Spec: "If authentication fails, or if the header key hk is empty (None), returns None"
+    if (!headerKey || encryptedHeader.length !== ENCRYPTED_HEADER_LENGTH) {
+        return null;
+    }
 
-    // DH Public Key Länge
-    const dhLength = view.getUint16(0, false);
-    // DH Public Key
-    const dh = data.slice(2, 2 + dhLength);
-    // PN
-    const pn = view.getUint32(2 + dhLength, false);
-    // N
-    const n = view.getUint32(2 + dhLength + 4, false);
-
-    return {dh, pn, n};
+    try {
+        const nonce = encryptedHeader.slice(0, 24);
+        const ciphertext = encryptedHeader.slice(24);
+        const cipher = xchacha20poly1305(headerKey, nonce);
+        const plaintext = cipher.decrypt(ciphertext);
+        return deserializeHeaderFromEncryption(plaintext);
+    } catch {
+        return null;
+    }
 }
 
+/**
+ * Serializes a header for encryption: dh_length(2) + dh + pn(4) + n(4).
+ */
+function serializeHeaderForEncryption(header: MessageHeader): Uint8Array {
+    const MAX_UINT32 = 0xFFFFFFFF;
+    if (header.n >= MAX_UINT32 || header.pn >= MAX_UINT32) {
+        throw new Error('Message counter overflow (n/pn >= 2^32)');
+    }
+    if (header.dh.length !== 32) {
+        throw new Error(`Header DH public key must be 32 bytes, got ${header.dh.length}`);
+    }
+
+    const result = new Uint8Array(HEADER_PLAINTEXT_LENGTH);
+    const view = new DataView(result.buffer);
+    view.setUint16(0, header.dh.length, false);
+    result.set(header.dh, 2);
+    view.setUint32(2 + header.dh.length, header.pn, false);
+    view.setUint32(2 + header.dh.length + 4, header.n, false);
+    return result;
+}
+
+function deserializeHeaderFromEncryption(data: Uint8Array): MessageHeader {
+    const view = new DataView(data.buffer, data.byteOffset, data.byteLength);
+    const dhLength = view.getUint16(0, false);
+    // Reject anything that is not the exact expected layout
+    if (dhLength !== 32 || data.length !== HEADER_PLAINTEXT_LENGTH) {
+        throw new Error('Malformed header plaintext');
+    }
+    const dh = data.slice(2, 2 + dhLength);
+    const pn = view.getUint32(2 + dhLength, false);
+    const n = view.getUint32(2 + dhLength + 4, false);
+    return {dh, pn, n};
+}

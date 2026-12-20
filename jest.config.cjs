@@ -21,6 +21,7 @@ module.exports = {
         useESM: true,
         tsconfig: {
           module: 'ES2022',
+          moduleResolution: 'Bundler',
           esModuleInterop: true,
           allowSyntheticDefaultImports: true,
         },

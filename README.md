@@ -1,273 +1,166 @@
-# Signal Protocol React Library
+# signal-protocol-react-lib
 
-Eine TypeScript-Implementierung des **Signal Protocol** für sichere End-to-End-Verschlüsselung.
+TypeScript implementation of the Signal Protocol for React Native apps, paired
+with a Spring Boot backend that distributes public prekeys and relays
+encrypted envelopes.
 
-## 📋 Inhaltsverzeichnis
+- **Double Ratchet** (spec rev. 4, section 4 header-encryption variant)
+- **PQXDH** (spec rev. 3) with X25519 + ML-KEM-1024
+- **XEdDSA** (spec rev. 1) for signatures and JWT authentication
 
-- [Features](#features)
-- [Installation](#installation)
-- [Verwendung](#verwendung)
-- [Verwendungsanleitungen](./USAGE.md) 📖 **Detaillierte Szenarien**
-- [API-Dokumentation](#api-dokumentation)
-- [Signal Spec Compliance](#signal-spec-compliance)
-- [Sicherheitshinweise](#sicherheitshinweise)
-- [Entwicklung](#entwicklung)
-- [Lizenz](#lizenz)
+Built on `@noble/curves`, `@noble/ciphers`, `@noble/hashes` and
+`crystals-kyber-js` — no BouncyCastle, no native code.
 
-## ✨ Features
+## Status and honest limitations
 
-- ✅ **Double Ratchet Algorithm**: Vollständige Implementierung gemäß Signal Protocol Spec (Section 3)
-- ✅ **X25519 (Curve25519)**: ECDH mit X25519 gemäß RFC 7748 (Signal-Standard)
-- ✅ **HKDF-SHA512**: Schlüsselableitung gemäß RFC 5869 mit SHA-512
-- ✅ **AES-256-GCM**: Authenticated Encryption with Associated Data
-- ✅ **Out-of-Order Messages**: Unterstützung für verspätete/ungeordnete Nachrichten
-- ✅ **PN (Previous Number)**: Korrekte Behandlung von Chain-Übergängen
-- ✅ **Associated Data**: Header-Authentifizierung
-- ✅ **TypeScript**: Vollständig typisiert für bessere IDE-Unterstützung
-- ✅ **32 Tests**: 97% Code Coverage
+- D6 (SPQR / Triple Ratchet, Double Ratchet spec sections 5/6) is **not**
+  implemented. Groups, multi-device fan-out and sealed sender are out of scope.
+- **Interop with libsignal is not a goal.** Encodings and constants are our own
+  choices, as the spec allows.
+- Crypto runs in JS: private keys live in JS memory while in use. Native
+  secure storage protects them only at rest. If keys must never enter JS,
+  the alternative is native libsignal behind an RN bridge (AGPL-3.0).
+- Protocol constants changed vs earlier releases (`DIGITAL5_CURVE25519_SHA-512_ML-KEM-1024`,
+  XChaCha20-Poly1305 header AEAD, EncodeEC/EncodeKEM prefixes) — **breaking**;
+  existing sessions must be re-established.
 
-## 📦 Installation
-
-### Für lokale Entwicklung:
+## Setup
 
 ```bash
-# Repository klonen
-git clone ...
-cd SignalProtocolReactLib
-
-# Dependencies installieren
-npm install
-
-# Tests ausführen
-npm test
-
-# Build erstellen
-npm run build
+npm install signal-protocol-react-lib react-native-get-random-values
 ```
 
-### In ein anderes Projekt einbinden:
+In the app's entry file, **before anything else**:
 
-**Option 1: npm link (Entwicklung)**
-
-```bash
-# Im SignalProtocolReactLib Verzeichnis:
-npm link
-
-# In deinem Projekt:
-npm link signal-protocol-react-lib
+```ts
+import 'react-native-get-random-values';
 ```
 
-**Option 2: Direkter Pfad in package.json**
+The library also uses the standard `TextEncoder` and `TextDecoder` globals.
+If your React Native runtime does not provide them, install a UTF-8 polyfill
+before importing the library. Node 20.19+ does not need these polyfills.
 
-```json
-{
-  "dependencies": {
-    "signal-protocol-react-lib": "file:../SignalProtocolReactLib"
-  }
-}
-```
-## 🚀 Verwendung
+## Quick start
 
-### Grundlegende Verwendung
+```ts
+import {
+  generateIdentity, generateSignedPreKey, generateLastResortKemPreKey,
+  generateOneTimePreKeys, generateOneTimeKemPreKeys, toPublicUpload,
+  pqxdhInitiate, pqxdhRespond, encrypt,
+  serializeIdentity, serializeSignedPreKey, serializeKemPreKey,
+  serializeOneTimePreKey, serializeSession, serializeMessage, deserializeMessage,
+  isInitialMessage, messageType,
+} from 'signal-protocol-react-lib';
 
-```typescript
-// Bei lokaler Entwicklung (innerhalb des Projekts):
-import {generateKeyPair, deriveSharedSecret, HKDF, DR_Init} from './src/double-ratchet';
+// --- once per device ---
+const identity = generateIdentity();
+const spk = generateSignedPreKey(identity, 1);
+const kem = await generateLastResortKemPreKey(identity, 7);
+const otks = generateOneTimePreKeys(100, 20);
+const kemOtks = await generateOneTimeKemPreKeys(identity, 20, 20);
+await secureStore.set('identity', serializeIdentity(identity));
+await secureStore.set(`spk:${spk.id}`, serializeSignedPreKey(spk));
+for (const key of [kem, ...kemOtks]) await secureStore.set(`kem:${key.id}`, serializeKemPreKey(key));
+for (const key of otks) await secureStore.set(`opk:${key.id}`, serializeOneTimePreKey(key));
+const userId = await api.register({username, ...toPublicUpload(identity, spk, kem, otks, kemOtks)});
 
-// Oder wenn als Package eingebunden:
-// import { generateKeyPair, deriveSharedSecret, HKDF, DR_Init } from 'signal-protocol-react-lib';
-
-// 1. Generiere Schlüsselpaare
-const ourIdentityKeyPair = await generateKeyPair();
-const ourEphemeralKeyPair = await generateKeyPair();
-
-// 2. Empfange öffentliche Schlüssel der Gegenseite
-const theirIdentityPublicKey = /* ... */;
-const theirEphemeralPublicKey = /* ... */;
-
-// 3. Initialisiere den Root Key (z.B. aus einem X3DH Handshake)
-const rootKey = new Uint8Array(32); // 32 zufällige Bytes
-
-// 4. Initialisiere den Double Ratchet State
-const drState = await DR_Init({
-    rootKey,
-    ourIdentityKeyPair,
-    theirIdentityPublicKey,
-    ourEphemeralKeyPair,
-    theirEphemeralPublicKey
+// --- Alice starts a session ---
+const bundle = await api.getBundle(bobUserId, bobDeviceId);   // PreKeyBundle
+let {session, initialMessage} =
+    await pqxdhInitiate(identity, bundle, utf8('hello'));
+await secureStore.set(`session:${bobUserId}:${bobDeviceId}`, serializeSession(session));
+await api.sendMessage({
+  recipientUserId: bobUserId, recipientDeviceId: bobDeviceId,
+  type: 'INITIAL', content: serializeMessage(initialMessage),
 });
 
-console.log('Double Ratchet State initialisiert:', drState);
+// --- Bob responds ---
+const incoming = deserializeMessage(envelope.content);
+if (!isInitialMessage(incoming)) throw new Error('Expected an initial message');
+const keys = await loadKeysFromStore(incoming);  // ResponderKeys matching the message ids
+const {session: bobSession, plaintext, usedOneTimePreKeyId, usedOneTimeKemPreKeyId} =
+    await pqxdhRespond(bobIdentity, keys, incoming);
+await secureStore.set(`session:${aliceUserId}:${aliceDeviceId}`, serializeSession(bobSession));
+// then delete the used one-time keys and acknowledge the envelope
+
+// --- messaging ---
+const out = await encrypt(session, utf8('hi'));
+session = out.session;
+await secureStore.set(`session:${bobUserId}:${bobDeviceId}`, serializeSession(session));
+await api.sendMessage({
+  recipientUserId: bobUserId, recipientDeviceId: bobDeviceId,
+  type: messageType(out.message), content: serializeMessage(out.message),
+});
 ```
 
-### ECDH Schlüsselaustausch
+## Rules for the app
 
-```typescript
-import {generateKeyPair, deriveSharedSecret} from 'signal-protocol-react-lib';
+1. **Persist before acting**: after `encrypt`, store the new session, then
+   send. After `decrypt`, store the new session, then display/acknowledge.
+2. **One message at a time per session**: serialize encrypt/decrypt per peer
+   with a simple async queue.
+3. **Separate storage items**: `identity`, `spk:<id>`, `kem:<id>`, `opk:<id>`,
+   `session:<peerUserId>:<deviceId>`.
+4. **Delete used one-time keys** returned by `pqxdhRespond` immediately after
+   storing the session (never the last-resort KEM key).
+5. **Rotate** the signed prekey and last-resort KEM key periodically
+   (e.g. weekly); keep the previous private keys for a grace period (~7 days)
+   for delayed messages, then delete.
+6. **Replenish** one-time prekeys when the backend reports a low count
+   (`GET /api/v1/keys/count`).
+7. **Polyfill first**: `import 'react-native-get-random-values'` as the first
+   import of the app.
+8. **Storage limits**: an ML-KEM private key is ~4.2 KB in base64; sessions
+   grow with skipped keys up to `MAX_SKIPPED_TOTAL` (2000). Verify the limits
+   of the chosen secure-storage library.
+9. **Identity verification**: pin peer identity keys, display
+   `fingerprint(identityPublicKey)` for out-of-band comparison, and warn
+   before establishing a session with a changed peer identity. This fingerprint
+   is not a libsignal safety number.
+10. **Key ids**: unsigned 32-bit integers, app-chosen. One `IdKEM` counter
+    covers both the last-resort and one-time KEM prekeys; `IdEC` covers
+    signed + one-time EC prekeys.
 
-// Generiere zwei Schlüsselpaare
-const aliceKeyPair = await generateKeyPair();
-const bobKeyPair = await generateKeyPair();
+## API overview
 
-// Beide Seiten können dasselbe gemeinsame Geheimnis ableiten
-const aliceSharedSecret = await deriveSharedSecret(
-    aliceKeyPair.privateKey,
-    bobKeyPair.publicKey
-);
+See `USAGE.md` for the full API and wire contracts,
+`SIGNAL_SPEC_COMPLIANCE.md` for spec-conformance details.
 
-const bobSharedSecret = await deriveSharedSecret(
-    bobKeyPair.privateKey,
-    aliceKeyPair.publicKey
-);
+| Function | Purpose |
+|---|---|
+| `generateIdentity` | X25519 identity key pair (clamped, XEdDSA-capable) |
+| `generateSignedPreKey` / `generateLastResortKemPreKey` / `generateOneTimePreKeys` / `generateOneTimeKemPreKeys` | prekey generation |
+| `toPublicUpload` | `PublicKeyUpload` DTO for `PUT /api/v1/keys` |
+| `pqxdhInitiate` | initiator handshake → `{session, initialMessage}` |
+| `pqxdhRespond` | responder handshake → `{session, plaintext, usedOneTimePreKeyId?, usedOneTimeKemPreKeyId?}` |
+| `encrypt` / `decrypt` | message encryption (`encrypt` returns `InitialMessage` while `pendingPreKey` is set) |
+| `serialize*` / `deserialize*` | strict versioned storage format |
+| `serializeMessage` / `deserializeMessage` | envelope `content` encoding |
+| `createAuthToken` | XEdDSA-signed JWT for `Authorization: Bearer` |
+| `fingerprint` | identity-key fingerprint for out-of-band comparison |
+| `isInitialMessage` / `messageType` | message discrimination |
 
-// aliceSharedSecret === bobSharedSecret
-```
+Errors: `InvalidSignatureError`, `InvalidSerializedStateError`,
+`DecryptionFailedError`, `TooManySkippedMessagesError`,
+`SessionNotReadyError`. Error messages never contain key material.
 
-### HKDF Schlüsselableitung
+When Bob receives an `InitialMessage` and already has a session for that peer,
+call `decrypt` (not `pqxdhRespond`) — it validates the embedded identity key
+against the session.
 
-```typescript
-import {HKDF} from 'signal-protocol-react-lib';
+## TypeScript and Java KEM upload test fixture
 
-const hkdf = new HKDF('SHA-256');
+[`kem-uploads-v1.json`](__tests__/fixtures/kem-uploads-v1.json) contains only
+synthetic public keys and signatures in lowercase hex. Use `identityKey` (a
+32-byte X25519 public key) to verify both distinct 1568-byte ML-KEM-1024 keys:
 
-// Leite Schlüsselmaterial ab
-const salt = new Uint8Array(32); // Zufälliger Salt
-const inputKeyMaterial = new Uint8Array(32); // Eingabeschlüssel
-const derivedKeys = await hkdf.deriveKeys(salt, inputKeyMaterial, 64);
-
-// Teile die abgeleiteten Schlüssel auf
-const key1 = derivedKeys.slice(0, 32);
-const key2 = derivedKeys.slice(32, 64);
-```
-
-## 📚 API-Dokumentation
-
-### `generateKeyPair(): Promise<KeyPair>`
-
-Generiert ein neues ECDH-Schlüsselpaar (P-256).
-
-**Rückgabe:**
-
-- `Promise<KeyPair>`: Ein Objekt mit `publicKey` und `privateKey` als `Uint8Array`
-
-### `deriveSharedSecret(privateKeyBytes: Uint8Array, publicKeyBytes: Uint8Array): Promise<Uint8Array>`
-
-Leitet ein gemeinsames Geheimnis mittels ECDH ab.
-
-**Parameter:**
-
-- `privateKeyBytes`: Unser privater Schlüssel (PKCS#8 Format)
-- `publicKeyBytes`: Öffentlicher Schlüssel der Gegenseite (Raw Format)
-
-**Rückgabe:**
-
-- `Promise<Uint8Array>`: Das abgeleitete gemeinsame Geheimnis (32 Bytes)
-
-### `HKDF`
-
-Klasse für HMAC-based Key Derivation Function.
-
-#### `constructor(hash?: string)`
-
-Erstellt eine neue HKDF-Instanz.
-
-**Parameter:**
-
-- `hash` (optional): Der zu verwendende Hash-Algorithmus (Standard: `'SHA-256'`)
-
-#### `deriveKeys(salt: Uint8Array, inputKeyMaterial: Uint8Array, length: number): Promise<Uint8Array>`
-
-Leitet Schlüsselmaterial mit HKDF ab.
-
-**Parameter:**
-
-- `salt`: Salt-Wert für die Extraktion
-- `inputKeyMaterial`: Das Eingabeschlüsselmaterial
-- `length`: Die gewünschte Länge des abgeleiteten Schlüssels in Bytes
-
-**Rückgabe:**
-
-- `Promise<Uint8Array>`: Das abgeleitete Schlüsselmaterial
-
-### `DR_Init(params: DRInitParams): Promise<DRState>`
-
-Initialisiert den Double Ratchet State.
-
-**Parameter:**
-
-- `params.rootKey`: Root Key für die Schlüsselableitung
-- `params.ourIdentityKeyPair`: Unser Identity-Schlüsselpaar
-- `params.theirIdentityPublicKey`: Öffentlicher Identity-Schlüssel der Gegenseite
-- `params.ourEphemeralKeyPair`: Unser ephemerer Schlüssel
-- `params.theirEphemeralPublicKey`: Öffentlicher ephemerer Schlüssel der Gegenseite
-
-**Rückgabe:**
-
-- `Promise<DRState>`: Der initialisierte Double Ratchet State
-
-## 🔒 Sicherheitshinweise
-
-- **Zufällige Schlüssel**: Verwende immer kryptographisch sichere Zufallszahlen für Schlüssel und Salts
-- **Schlüsselverwaltung**: Bewahre private Schlüssel sicher auf und gebe sie niemals weiter
-- **Forward Secrecy**: Die Library implementiert Forward Secrecy durch regelmäßige Schlüsselrotation
-- **Authentifizierung**: Stelle sicher, dass öffentliche Schlüssel authentifiziert sind (z.B. durch
-  Fingerprint-Vergleich)
-
-## 🛠️ Entwicklung
-
-### Projekt klonen
-
-```bash
-git clone https://github.com/yourusername/signal-protocol-react-lib.git
-cd signal-protocol-react-lib
-```
-
-### Dependencies installieren
-
-```bash
-npm install
-```
-
-### Build
-
-```bash
-npm run build
-```
-
-### Tests ausführen
-
-```bash
-npm test
-```
-
-### KEM-Uploads: Testvektor für TypeScript und Java
-
-[kem-uploads-v1.json](__tests__/fixtures/kem-uploads-v1.json) enthält nur synthetische öffentliche Schlüssel und Signaturen in Hex (`0–9`, `a–f`).
-Prüfe beide Signaturen mit `identityKey` (öffentlicher X25519-Schlüssel, 32 Byte).
-
-| Öffentlicher ML-KEM-1024-Schlüssel (1568 Byte, 3136 Hex-Zeichen) | XEdDSA-Signatur (64 Byte, 128 Hex-Zeichen) |
-| --- | --- |
+| Public key | XEdDSA signature (64 bytes) |
+|---|---|
 | `registration.kemKey` | `registration.keyKemSignature` |
 | `oneTime.oneTimeKemKey` | `oneTime.oneTimeKemSignature` |
 
-`signKey` und `verifySignature` verwenden die **dekodierten Bytes** der beiden unterschiedlichen KEM-Schlüssel, nicht den Hex-Text in UTF-8.
-Für JWTs erhalten `signBytes` und `verifyBytes` die ASCII-Bytes von `base64url(header).base64url(payload)`.
-
-**Java ab 17:** Lies die Datei aus einem festen Git-Commit, nicht aus dem npm-Paket: `Files.readString(checkout.resolve("__tests__/fixtures/kem-uploads-v1.json"))`.
-Prüfe `version == 1` und dekodiere die Hex-Felder mit `HexFormat.of().parseHex(hex)`.
-
-## 📄 Lizenz
-
-MIT
-
-## 🤝 Beitragen
-
-Beiträge sind willkommen! Bitte erstelle einen Pull Request oder öffne ein Issue.
-
-## 📖 Weitere Ressourcen
-
-- [Signal Protocol Dokumentation](https://signal.org/docs/)
-- [Double Ratchet Algorithm](https://signal.org/docs/specifications/doubleratchet/)
-- [X3DH Key Agreement](https://signal.org/docs/specifications/x3dh/)
-- [RFC 5869 (HKDF)](https://tools.ietf.org/html/rfc5869)
-
+KEM signatures cover the decoded key bytes, not the UTF-8 text of the hex
+encoding. JWT signatures cover the ASCII bytes of
+`base64url(header).base64url(payload)`. Java 17+ consumers should read the
+fixture from a pinned Git checkout, check `version == 1`, and decode the hex
+fields with `HexFormat.of().parseHex(hex)`.

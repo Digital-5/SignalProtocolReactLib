@@ -113,11 +113,12 @@ describe('PQXDH_Tests', () => {
             const bobIdentityKeys = generateX25519Keys();
             const bobEphemeral = generateX25519Keys();
             const bobOneTimeKeys = generateX25519Keys();
-            const aliceDH1 = await stringDiffieHellman(aliceIdentityKeys.privateKey, bobIdentityKeys.publicKey);
+            // Spec: DH1 = DH(IKA, SPKB), DH2 = DH(EKA, IKB), DH3 = DH(EKA, SPKB), DH4 = DH(EKA, OPKB)
+            const aliceDH1 = await stringDiffieHellman(aliceIdentityKeys.privateKey, bobEphemeral.publicKey);
             const aliceDH2 = await stringDiffieHellman(aliceEphemeral.privateKey, bobIdentityKeys.publicKey);
             const aliceDH3 = await stringDiffieHellman(aliceEphemeral.privateKey, bobEphemeral.publicKey);
             const aliceDH4 = await stringDiffieHellman(aliceEphemeral.privateKey, bobOneTimeKeys.publicKey);
-            const bobDH1 = await stringDiffieHellman(bobIdentityKeys.privateKey, aliceIdentityKeys.publicKey);
+            const bobDH1 = await stringDiffieHellman(bobEphemeral.privateKey, aliceIdentityKeys.publicKey);
             const bobDH2 = await stringDiffieHellman(bobIdentityKeys.privateKey, aliceEphemeral.publicKey);
             const bobDH3 = await stringDiffieHellman(bobEphemeral.privateKey, aliceEphemeral.publicKey);
             const bobDH4 = await stringDiffieHellman(bobOneTimeKeys.privateKey, aliceEphemeral.publicKey);

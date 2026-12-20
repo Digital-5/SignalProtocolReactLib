@@ -4,16 +4,16 @@
  */
 
 // Kryptografische Hilfsfunktionen
-export * from './CryptoUtils';
+export * from './CryptoUtils.js';
 
 // HKDF (Schlüsselableitung)
-export * from './HKDF';
+export * from './HKDF.js';
 
 // Double Ratchet State und Initialisierung
-export * from './DR_Interfaces';
+export * from './DR_Interfaces.js';
 
 // Header Encryption (Signal Protocol Section 4)
-export * from './HeaderEncryption';
-export * from './DR_Init_HE';
-export * from './DR_Ratchet_HE';
+export * from './HeaderEncryption.js';
+export * from './DR_Init_HE.js';
+export * from './DR_Ratchet_HE.js';
 
