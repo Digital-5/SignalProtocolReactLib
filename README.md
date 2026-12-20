@@ -147,3 +147,20 @@ Errors: `InvalidSignatureError`, `InvalidSerializedStateError`,
 When Bob receives an `InitialMessage` and already has a session for that peer,
 call `decrypt` (not `pqxdhRespond`) — it validates the embedded identity key
 against the session.
+
+## TypeScript and Java KEM upload test fixture
+
+[`kem-uploads-v1.json`](__tests__/fixtures/kem-uploads-v1.json) contains only
+synthetic public keys and signatures in lowercase hex. Use `identityKey` (a
+32-byte X25519 public key) to verify both distinct 1568-byte ML-KEM-1024 keys:
+
+| Public key | XEdDSA signature (64 bytes) |
+|---|---|
+| `registration.kemKey` | `registration.keyKemSignature` |
+| `oneTime.oneTimeKemKey` | `oneTime.oneTimeKemSignature` |
+
+KEM signatures cover the decoded key bytes, not the UTF-8 text of the hex
+encoding. JWT signatures cover the ASCII bytes of
+`base64url(header).base64url(payload)`. Java 17+ consumers should read the
+fixture from a pinned Git checkout, check `version == 1`, and decode the hex
+fields with `HexFormat.of().parseHex(hex)`.
