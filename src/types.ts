@@ -123,6 +123,9 @@ export interface SendEnvelope {
     content: string;
 }
 
+/** Result of verifying a scanned safety number QR URI. */
+export type SafetyNumberQrResult = 'match' | 'mismatch' | 'invalid';
+
 /** A queued envelope returned by POST or GET /api/v1/messages. */
 export interface Envelope extends SendEnvelope {
     id: number;

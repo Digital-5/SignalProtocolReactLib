@@ -25,6 +25,9 @@ export {
     messageType,
     createAuthToken,
     fingerprint,
+    safetyNumber,
+    safetyNumberQr,
+    verifySafetyNumberQr,
     encodeEC,
     encodeKEM,
     ENCODE_EC_PREFIX,
@@ -38,6 +41,9 @@ export {
     CURVE_KEY_LENGTH,
     AD_LENGTH,
     AUTH_TOKEN_MAX_TTL_SECONDS,
+    SAFETY_NUMBER_VERSION,
+    SAFETY_NUMBER_ITERATIONS,
+    SAFETY_NUMBER_QR_PREFIX,
 } from './protocol.js';
 export {
     serializeIdentity,
