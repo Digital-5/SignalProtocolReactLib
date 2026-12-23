@@ -148,6 +148,24 @@ authenticate, exchange ciphertexts, and acknowledge delivery over HTTP.
 To test a disposable server directly, run
 `node scripts/test-backend.mjs http://localhost:8080/api/v1` from this repository.
 
+## Safety numbers & QR verification
+
+```ts
+safetyNumber(localId, localIdentityPublicKey, remoteId, remoteIdentityPublicKey): string
+// Signal Numeric Fingerprint v0: 5200x SHA-512 over u16be(0) || EncodeEC(pk) || UTF8(id),
+// six 5-byte big-endian unsigned chunks mod 100000 zero-padded to 5 digits per party,
+// lexicographically sorted into 12 space-separated 5-digit decimal blocks.
+
+safetyNumberQr(localId, localIdentityPublicKey, remoteId, remoteIdentityPublicKey): string
+// "D5:sn:1:<b64url(hashA32)>:<b64url(hashB32)>" with sorted 32-byte party digests (no plaintext IDs).
+
+verifySafetyNumberQr(scanned, localId, localIdentityPublicKey, remoteId, remoteIdentityPublicKey)
+    : 'match' | 'mismatch' | 'invalid'
+// Constant-time byte comparison of the decoded 32-byte party digests.
+```
+
+`fingerprint(identityPublicKey)` remains exported for backward compatibility.
+
 ## Constants
 
 `MAX_SKIP = 1000` (per chain), `MAX_SKIPPED_TOTAL = 2000` (per session,

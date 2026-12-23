@@ -19,6 +19,7 @@ import {
     ResponderKeys,
     PublicKeyUpload,
     PreKeyBundle,
+    SafetyNumberQrResult,
 } from './types.js';
 import {
     InvalidSignatureError,
@@ -50,12 +51,20 @@ export const SIGNATURE_LENGTH = 64;
 export const CURVE_KEY_LENGTH = 32;
 export const AD_LENGTH = 66;
 export const AUTH_TOKEN_MAX_TTL_SECONDS = 86400;
+export const SAFETY_NUMBER_VERSION = 0;
+export const SAFETY_NUMBER_ITERATIONS = 5200;
+export const SAFETY_NUMBER_QR_PREFIX = 'D5:sn:1:';
+const SAFETY_NUMBER_QR_HASH_LENGTH = 32;
+const SAFETY_NUMBER_QR_SEGMENT_LENGTH = 43; // ceil(32 * 8 / 6) unpadded base64url chars
+const SAFETY_NUMBER_QR_LENGTH =
+    SAFETY_NUMBER_QR_PREFIX.length + SAFETY_NUMBER_QR_SEGMENT_LENGTH + 1 + SAFETY_NUMBER_QR_SEGMENT_LENGTH;
+const B64URL_HASH32_RE = /^[A-Za-z0-9_-]{43}$/;
 
 const TEXT_ENCODER = new TextEncoder();
 
 /** EncodeEC: 0x05 || raw 32-byte Montgomery u. */
 export function encodeEC(publicKey: Uint8Array): Uint8Array {
-    if (publicKey.length !== CURVE_KEY_LENGTH) {
+    if (!(publicKey instanceof Uint8Array) || publicKey.length !== CURVE_KEY_LENGTH) {
         throw new InvalidSerializedStateError('Invalid EC public key length');
     }
     const out = new Uint8Array(ENCODE_EC_LENGTH);
@@ -583,4 +592,158 @@ export function fingerprint(identityPublicKey: Uint8Array): string {
         groups.push(hex.substring(i, i + 5));
     }
     return groups.join(' ');
+}
+
+interface ValidatedPartyInput {
+    idBytes: Uint8Array;
+    encodedPk: Uint8Array;
+}
+
+function validatePartyInput(id: string, identityPublicKey: Uint8Array): ValidatedPartyInput {
+    if (typeof id !== 'string') {
+        throw new InvalidSerializedStateError('Invalid party identifier');
+    }
+    return {
+        idBytes: TEXT_ENCODER.encode(id),
+        encodedPk: encodeEC(identityPublicKey),
+    };
+}
+
+function computePartyDigest(party: ValidatedPartyInput): Uint8Array {
+    const {idBytes, encodedPk} = party;
+    const init = new Uint8Array(2 + encodedPk.length + idBytes.length);
+    init[0] = (SAFETY_NUMBER_VERSION >> 8) & 0xff;
+    init[1] = SAFETY_NUMBER_VERSION & 0xff;
+    init.set(encodedPk, 2);
+    init.set(idBytes, 2 + encodedPk.length);
+
+    let digest = sha512(init);
+
+    const iterBuf = new Uint8Array(digest.length + encodedPk.length);
+    iterBuf.set(encodedPk, digest.length);
+    for (let i = 1; i < SAFETY_NUMBER_ITERATIONS; i++) {
+        iterBuf.set(digest, 0);
+        digest = sha512(iterBuf);
+    }
+    return digest;
+}
+
+function encodeSafetyNumberHalf(digest: Uint8Array): string {
+    const blocks: string[] = [];
+    for (let offset = 0; offset < 30; offset += 5) {
+        const chunk =
+            digest[offset] * 0x100000000 +
+            digest[offset + 1] * 0x1000000 +
+            digest[offset + 2] * 0x10000 +
+            digest[offset + 3] * 0x100 +
+            digest[offset + 4];
+        blocks.push((chunk % 100000).toString().padStart(5, '0'));
+    }
+    return blocks.join(' ');
+}
+
+/**
+ * Signal Numeric Fingerprint v0 symmetric safety number (12x5 decimal digits):
+ * 5200 iterations of SHA-512 per party over u16be(0) || EncodeEC(pk) || UTF8(id),
+ * six 5-byte big-endian unsigned chunks mod 100000 zero-padded to 5 digits,
+ * lexicographically sorted (min + max) into 12 space-separated 5-digit blocks.
+ */
+export function safetyNumber(
+    localId: string,
+    localIdentityPublicKey: Uint8Array,
+    remoteId: string,
+    remoteIdentityPublicKey: Uint8Array
+): string {
+    const local = validatePartyInput(localId, localIdentityPublicKey);
+    const remote = validatePartyInput(remoteId, remoteIdentityPublicKey);
+    const localHalf = encodeSafetyNumberHalf(computePartyDigest(local));
+    const remoteHalf = encodeSafetyNumberHalf(computePartyDigest(remote));
+    return localHalf <= remoteHalf ? `${localHalf} ${remoteHalf}` : `${remoteHalf} ${localHalf}`;
+}
+
+function compareBytes(a: Uint8Array, b: Uint8Array): number {
+    const len = Math.min(a.length, b.length);
+    for (let i = 0; i < len; i++) {
+        if (a[i] !== b[i]) {
+            return a[i] - b[i];
+        }
+    }
+    return a.length - b.length;
+}
+
+function sortedPartyHashes32(
+    local: ValidatedPartyInput,
+    remote: ValidatedPartyInput
+): [Uint8Array, Uint8Array] {
+    const localHash = computePartyDigest(local).slice(0, SAFETY_NUMBER_QR_HASH_LENGTH);
+    const remoteHash = computePartyDigest(remote).slice(0, SAFETY_NUMBER_QR_HASH_LENGTH);
+    return compareBytes(localHash, remoteHash) <= 0 ? [localHash, remoteHash] : [remoteHash, localHash];
+}
+
+/**
+ * Compact versioned QR URI encoding the sorted 32-byte party digests:
+ * "D5:sn:1:<b64url(hashA32)>:<b64url(hashB32)>"
+ * Contains zero plaintext usernames or user IDs.
+ */
+export function safetyNumberQr(
+    localId: string,
+    localIdentityPublicKey: Uint8Array,
+    remoteId: string,
+    remoteIdentityPublicKey: Uint8Array
+): string {
+    const local = validatePartyInput(localId, localIdentityPublicKey);
+    const remote = validatePartyInput(remoteId, remoteIdentityPublicKey);
+    const [hashA, hashB] = sortedPartyHashes32(local, remote);
+    return `${SAFETY_NUMBER_QR_PREFIX}${toBase64Url(hashA)}:${toBase64Url(hashB)}`;
+}
+
+function decodeStrictBase64Url32(segment: string): Uint8Array | null {
+    if (!B64URL_HASH32_RE.test(segment)) {
+        return null;
+    }
+    const padded = segment.replace(/-/g, '+').replace(/_/g, '/') + '=';
+    try {
+        return fromBase64Strict(padded, SAFETY_NUMBER_QR_HASH_LENGTH, 'safetyNumberQr');
+    } catch {
+        return null;
+    }
+}
+
+/**
+ * Verifies a scanned safety number QR URI ("D5:sn:1:<b64url(hashA32)>:<b64url(hashB32)>")
+ * against the local and remote party identities using constant-time byte comparison.
+ */
+export function verifySafetyNumberQr(
+    scanned: string,
+    localId: string,
+    localIdentityPublicKey: Uint8Array,
+    remoteId: string,
+    remoteIdentityPublicKey: Uint8Array
+): SafetyNumberQrResult {
+    const local = validatePartyInput(localId, localIdentityPublicKey);
+    const remote = validatePartyInput(remoteId, remoteIdentityPublicKey);
+
+    if (
+        typeof scanned !== 'string'
+        || scanned.length !== SAFETY_NUMBER_QR_LENGTH
+        || !scanned.startsWith(SAFETY_NUMBER_QR_PREFIX)
+    ) {
+        return 'invalid';
+    }
+    const sepIndex = SAFETY_NUMBER_QR_PREFIX.length + SAFETY_NUMBER_QR_SEGMENT_LENGTH;
+    if (scanned.charCodeAt(sepIndex) !== 0x3A /* ':' */) {
+        return 'invalid';
+    }
+    const scannedA = decodeStrictBase64Url32(
+        scanned.substring(SAFETY_NUMBER_QR_PREFIX.length, sepIndex)
+    );
+    const scannedB = decodeStrictBase64Url32(scanned.substring(sepIndex + 1));
+    if (scannedA === null || scannedB === null) {
+        return 'invalid';
+    }
+
+    const [expectedA, expectedB] = sortedPartyHashes32(local, remote);
+    const expected = concatenateUint8Arrays([expectedA, expectedB]);
+    const received = concatenateUint8Arrays([scannedA, scannedB]);
+    return constantTimeEquals(received, expected) ? 'match' : 'mismatch';
 }

@@ -137,7 +137,9 @@ See `USAGE.md` for the full API and wire contracts,
 | `serialize*` / `deserialize*` | strict versioned storage format |
 | `serializeMessage` / `deserializeMessage` | envelope `content` encoding |
 | `createAuthToken` | XEdDSA-signed JWT for `Authorization: Bearer` |
-| `fingerprint` | identity-key fingerprint for out-of-band comparison |
+| `safetyNumber` | Signal Numeric Fingerprint v0 symmetric 12x5 decimal safety number |
+| `safetyNumberQr` / `verifySafetyNumberQr` | versioned `D5:sn:1` QR URI (sorted 32-byte party digests, zero PII) and constant-time verifier |
+| `fingerprint` | legacy single-key hex fingerprint (kept for backward compatibility) |
 | `isInitialMessage` / `messageType` | message discrimination |
 
 Errors: `InvalidSignatureError`, `InvalidSerializedStateError`,
