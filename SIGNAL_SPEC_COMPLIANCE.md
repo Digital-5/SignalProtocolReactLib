@@ -36,7 +36,7 @@ inputs are rejected; decode failures return `false` (no logging of values).
 | Item | Value |
 |---|---|
 | curve | Curve25519 (X25519, all-zero DH output rejected) |
-| pqkem | ML-KEM-1024 (`crystals-kyber-js` `MlKem1024`) |
+| pqkem | ML-KEM-1024 (`@noble/post-quantum` `ml_kem1024`) |
 | EncodeEC / EncodeKEM | `0x05 ‖ u` (33 B) / `0x0A ‖ pk` (1569 B) |
 | Signatures | SPK: XEdDSA(IK, EncodeEC(SPK)); KEM: XEdDSA(IK, EncodeKEM(pk)) — both verified in `pqxdhInitiate` |
 | KDF | HKDF-SHA512, IKM `0xFF*32 ‖ KM`, salt 64 zero bytes, info `DIGITAL5_CURVE25519_SHA-512_ML-KEM-1024`, 32 B |

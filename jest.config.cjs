@@ -30,7 +30,7 @@ module.exports = {
     '^.+\\.js$': ['babel-jest', { configFile: './babel.config.cjs' }],
   },
   transformIgnorePatterns: [
-    'node_modules/(?!(@noble|crystals-kyber-js)/)',
+    'node_modules/(?!(@noble)/)',
   ],
 };
 

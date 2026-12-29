@@ -9,7 +9,7 @@ encrypted envelopes.
 - **XEdDSA** (spec rev. 1) for signatures and JWT authentication
 
 Built on `@noble/curves`, `@noble/ciphers`, `@noble/hashes` and
-`crystals-kyber-js` — no BouncyCastle, no native code.
+`@noble/post-quantum` — no BouncyCastle, no native code.
 
 ## Status and honest limitations
 

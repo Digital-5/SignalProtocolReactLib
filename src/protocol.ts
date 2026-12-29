@@ -6,7 +6,7 @@
 
 import {hkdf} from '@noble/hashes/hkdf.js';
 import {sha512} from '@noble/hashes/sha2.js';
-import {MlKem1024} from 'crystals-kyber-js';
+import {ml_kem1024} from '@noble/post-quantum/ml-kem.js';
 
 import {
     Identity,
@@ -118,8 +118,7 @@ export function generateSignedPreKey(identity: Identity, id: number): SignedPreK
 /** Generates the last-resort ML-KEM-1024 prekey: Sig(IK, EncodeKEM(pk), Z), lastResort = true. */
 export async function generateLastResortKemPreKey(identity: Identity, id: number): Promise<KemPreKey> {
     requireKeyIdValue(id, 'id');
-    const kem = new MlKem1024();
-    const [publicKey, privateKey] = await kem.generateKeyPair();
+    const {publicKey, secretKey: privateKey} = ml_kem1024.keygen();
     const signature = xeddsa_sign(identity.privateKey, encodeKEM(publicKey), getRandomBytes(64));
     return {
         id,
@@ -155,10 +154,9 @@ export async function generateOneTimeKemPreKeys(
     if (!Number.isInteger(count) || count < 0 || startId + count - 1 > 0xFFFFFFFF) {
         throw new InvalidSerializedStateError('Invalid count');
     }
-    const kem = new MlKem1024();
     const keys: KemPreKey[] = [];
     for (let i = 0; i < count; i++) {
-        const [publicKey, privateKey] = await kem.generateKeyPair();
+        const {publicKey, secretKey: privateKey} = ml_kem1024.keygen();
         const signature = xeddsa_sign(identity.privateKey, encodeKEM(publicKey), getRandomBytes(64));
         keys.push({id: startId + i, publicKey, privateKey, signature, lastResort: false, createdAt: Date.now()});
     }
@@ -321,8 +319,8 @@ export async function pqxdhInitiate(
     let CT: Uint8Array;
     let init: [Uint8Array, Uint8Array, Uint8Array];
     try {
-        const [ciphertext, ss] = await new MlKem1024().encap(PQPKB);
-        CT = ciphertext;
+        const {cipherText, sharedSecret: ss} = ml_kem1024.encapsulate(PQPKB);
+        CT = cipherText;
         init = await deriveRatchetInit(ss, dhPairs);
     } finally {
         EK.privateKey.fill(0);
@@ -416,14 +414,12 @@ export async function pqxdhRespond(
 
     const IKA = initialMessage.identityKey;
     const EKA = initialMessage.ephemeralKey;
-    const kem = new MlKem1024();
-
     try {
         const dhPairs: [Uint8Array, Uint8Array][] = [
             [keys.signedPreKey.privateKey, IKA], [identity.privateKey, EKA], [keys.signedPreKey.privateKey, EKA],
         ];
         if (opk) dhPairs.push([opk.privateKey, EKA]);
-        const ss = await kem.decap(initialMessage.kemCiphertext, keys.kemPreKey.privateKey);
+        const ss = ml_kem1024.decapsulate(initialMessage.kemCiphertext, keys.kemPreKey.privateKey);
         const [RK, HKA, NHKB] = await deriveRatchetInit(ss, dhPairs);
 
         const ad = concatenateUint8Arrays([encodeEC(IKA), encodeEC(identity.publicKey)]);
