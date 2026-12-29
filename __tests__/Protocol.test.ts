@@ -6,7 +6,7 @@
 import {x25519, ed25519} from '@noble/curves/ed25519.js';
 import {hkdf} from '@noble/hashes/hkdf.js';
 import {sha512} from '@noble/hashes/sha2.js';
-import {MlKem1024} from 'crystals-kyber-js';
+import {ml_kem1024} from '@noble/post-quantum/ml-kem.js';
 
 import {
     generateIdentity, generateSignedPreKey, generateLastResortKemPreKey,
@@ -57,8 +57,7 @@ describe('independent SK derivation check', () => {
         expect(aliceSession.ad).toHaveLength(66);
 
         // Recompute SK independently: SS from decap, DHs via noble x25519
-        const kemObj = new MlKem1024();
-        const SS = await kemObj.decap(initialMessage.kemCiphertext, kem.privateKey);
+        const SS = ml_kem1024.decapsulate(initialMessage.kemCiphertext, kem.privateKey);
         const DH1 = x25519.getSharedSecret(alice.privateKey, spk.publicKey);
         // Alice's EK private key is wiped; recompute the shared secrets from Bob's side
         // (DH(EKA, X) == DH(X, EKA) is also exercised implicitly by matching session keys)

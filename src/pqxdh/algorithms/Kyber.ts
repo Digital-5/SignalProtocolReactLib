@@ -1,13 +1,12 @@
-import { MlKem1024 } from "crystals-kyber-js";
+import { ml_kem1024 } from "@noble/post-quantum/ml-kem.js";
 
 /**
  * Generates a Kyber-1024 keypair.
  * @returns Promise with publicKey and privateKey as Uint8Array
  */
 export async function generateKemKeypair(): Promise<{ publicKey: Uint8Array, privateKey: Uint8Array }> {
-	const kyber = new MlKem1024();
-	const [publicKey, privateKey] = await kyber.generateKeyPair();
-	return { publicKey, privateKey };
+	const { publicKey, secretKey } = ml_kem1024.keygen();
+	return { publicKey, privateKey: secretKey };
 }
 
 /**
@@ -16,9 +15,7 @@ export async function generateKemKeypair(): Promise<{ publicKey: Uint8Array, pri
  * @returns Promise with ciphertext and sharedSecret as Uint8Array
  */
 export async function encapsulate(publicKey: Uint8Array): Promise<{ cipherText: Uint8Array, sharedSecret: Uint8Array }> {
-	const kyber = new MlKem1024();
-	const [cipherText, sharedSecret] = await kyber.encap(publicKey);
-	return { cipherText, sharedSecret };
+	return ml_kem1024.encapsulate(publicKey);
 }
 
 /**
@@ -28,7 +25,5 @@ export async function encapsulate(publicKey: Uint8Array): Promise<{ cipherText: 
  * @returns Promise with sharedSecret as Uint8Array
  */
 export async function decapsulate(cipherText: Uint8Array, privateKey: Uint8Array): Promise<Uint8Array> {
-	const kyber = new MlKem1024();
-	const sharedSecret = await kyber.decap(cipherText, privateKey);
-	return sharedSecret;
+	return ml_kem1024.decapsulate(cipherText, privateKey);
 }
